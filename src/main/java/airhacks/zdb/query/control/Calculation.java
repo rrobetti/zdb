@@ -123,6 +123,7 @@ public class Calculation {
 
     Kind callKind(String name, List<Expression> arguments, Scope scope) {
         Functions.requireKnown(name);
+        Functions.requireArity(name, arguments.size());
         return Functions.kind(name, arguments.stream().map(argument -> Optional.ofNullable(kind(argument, scope))).toList());
     }
 

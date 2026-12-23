@@ -1,6 +1,7 @@
 package airhacks.zdb.query.control;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -24,7 +25,7 @@ public interface Functions {
     Set<String> FLOATING = Set.of("SQRT", "FLOOR", "CEIL", "CEILING", "DOUBLE", "ACOS", "ASIN", "ATAN", "ATAN2", "COS", "SIN",
             "TAN", "COT", "COSH", "SINH", "TANH", "DEGREES", "RADIANS", "EXP", "LN", "LOG", "LOG10", "PI");
     Set<String> NAMES = Set.of("CURRENT_SCHEMA", "CURRENT_USER", "USER", "SESSION_USER");
-    Set<String> AS_FIRST_ARGUMENT = Set.of("ABS", "ABSVAL", "MOD", "COALESCE", "VALUE", "NULLIF");
+    Set<String> AS_FIRST_ARGUMENT = Set.of("ABS", "ABSVAL", "MOD", "ROUND", "COALESCE", "VALUE", "NULLIF");
     Set<String> DATES = Set.of("DATE", "CURRENT_DATE");
     Set<String> TIMES = Set.of("TIME", "CURRENT_TIME");
     Set<String> TIMESTAMPS = Set.of("TIMESTAMP", "CURRENT_TIMESTAMP");
@@ -38,8 +39,21 @@ public interface Functions {
         }
     }
 
+    static void requireArity(String name, int count) {
+        if ("ROUND".equals(name) && (count < 1 || count > 2)) {
+            throw Reason.NO_SUCH_FUNCTION.of(name);
+        }
+    }
+
     /// The kind of value the function gives, or null when only the value tells.
     static Kind kind(String name, List<Optional<Kind>> arguments) {
+        requireArity(name, arguments.size());
+        if ("ROUND".equals(name)) {
+            requireNumber(arguments.getFirst(), "DOUBLE");
+            if (arguments.size() == 2) {
+                requireNumber(arguments.get(1), "INTEGER");
+            }
+        }
         if (TEXT.contains(name) || NAMES.contains(name)) {
             return Kind.LIMITED_LENGTH_TEXT;
         }
@@ -62,6 +76,7 @@ public interface Functions {
     }
 
     static Object call(String name, List<Object> arguments) {
+        requireArity(name, arguments.size());
         if (!KEEP_MISSING.contains(name) && arguments.stream().anyMatch(Objects::isNull)) {
             return null;
         }
@@ -75,6 +90,7 @@ public interface Functions {
             case "SUBSTR" -> part(arguments);
             case "LOCATE" -> locate(arguments);
             case "ABS", "ABSVAL" -> absolute(number(arguments, 0));
+            case "ROUND" -> round(arguments);
             case "MOD" -> Calculation.arithmetic("%", number(arguments, 0), number(arguments, 1));
             case "SQRT" -> Math.sqrt(floating(arguments, 0));
             case "ACOS" -> Math.acos(floating(arguments, 0));
@@ -129,6 +145,78 @@ public interface Functions {
 
     static double floating(List<Object> arguments, int position) {
         return number(arguments, position).doubleValue();
+    }
+
+    static void requireNumber(Optional<Kind> kind, String target) {
+        kind.ifPresent(actual -> {
+            if (!Calculation.isNumber(actual)) {
+                throw Reason.NOT_CONVERTIBLE.of(Calculation.typeName(actual), target);
+            }
+        });
+    }
+
+    /// Rounds to the requested decimal place, with ties away from zero and the input's numeric kind retained.
+    static Object round(List<Object> arguments) {
+        var value = number(arguments, 0);
+        var precision = arguments.size() == 1 ? 0 : precision(arguments.get(1));
+        if (value instanceof Double floating) {
+            if (!Double.isFinite(floating)) {
+                return floating;
+            }
+            if (precision < -309) {
+                return Math.copySign(0.0, floating);
+            }
+            if (precision > Calculation.MAX_DECIMAL_DIGITS) {
+                return floating;
+            }
+            try {
+                return ValueOrder.decimal(floating).setScale(precision, RoundingMode.HALF_UP).doubleValue();
+            } catch (ArithmeticException _) {
+                throw Reason.OUT_OF_RANGE.of("DOUBLE");
+            }
+        }
+        if (value instanceof Long whole) {
+            if (precision >= 0) {
+                return whole;
+            }
+            if (precision < -Calculation.WHOLE_NUMBER_DIGITS - 9) {
+                return 0L;
+            }
+            try {
+                return BigDecimal.valueOf(whole).setScale(precision, RoundingMode.HALF_UP).longValueExact();
+            } catch (ArithmeticException _) {
+                throw Reason.OUT_OF_RANGE.of("BIGINT");
+            }
+        }
+
+        var decimal = (BigDecimal) value;
+        if (precision > Calculation.MAX_DECIMAL_DIGITS) {
+            throw Reason.OUT_OF_RANGE.of("DECIMAL");
+        }
+        try {
+            var rounded = decimal.setScale(precision, RoundingMode.HALF_UP);
+            if (precision < 0 && rounded.scale() < 0
+                    && (long) rounded.precision() - rounded.scale() <= Calculation.MAX_DECIMAL_DIGITS) {
+                return rounded.setScale(0);
+            }
+            return rounded;
+        } catch (ArithmeticException _) {
+            throw Reason.OUT_OF_RANGE.of("DECIMAL");
+        }
+    }
+
+    static int precision(Object value) {
+        if (!(value instanceof Number number)) {
+            throw Reason.NOT_CONVERTIBLE.of(ValueOrder.typeName(value), "INTEGER");
+        }
+        try {
+            if (number instanceof Double floating && !Double.isFinite(floating)) {
+                throw new ArithmeticException();
+            }
+            return ValueOrder.decimal(number).intValueExact();
+        } catch (ArithmeticException _) {
+            throw Reason.OUT_OF_RANGE.of("INTEGER");
+        }
     }
 
     static Object absolute(Number number) {
