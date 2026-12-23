@@ -7,6 +7,7 @@ import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import javax.sql.rowset.serial.SerialBlob;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -18,6 +19,7 @@ public interface Conversion {
     /// A statement takes whole numbers, decimal numbers, floating-point numbers, texts, choices, and dates and times without a zone.
     static Object given(Object value) {
         return switch (value) {
+            case byte[] bytes -> bytes.clone();
             case Integer whole -> whole.longValue();
             case Short whole -> whole.longValue();
             case Byte whole -> whole.longValue();
@@ -32,8 +34,9 @@ public interface Conversion {
     }
 
     /// Dates and times leave a row in the types of the platform.
-    static Object shown(Object value) {
+    static Object shown(Object value) throws SQLException {
         return switch (value) {
+            case byte[] bytes -> new SerialBlob(bytes);
             case LocalDate date -> Date.valueOf(date);
             case LocalTime time -> Time.valueOf(time);
             case LocalDateTime timestamp -> Timestamp.valueOf(timestamp);
@@ -41,11 +44,20 @@ public interface Conversion {
         };
     }
 
-    static String text(Object value) {
+    static String text(Object value) throws SQLException {
         return switch (value) {
             case null -> null;
+            case byte[] _ -> throw notConvertible("VARCHAR", value);
             case BigDecimal decimal -> decimal.toPlainString();
             default -> String.valueOf(shown(value));
+        };
+    }
+
+    static byte[] bytes(Object value) throws SQLException {
+        return switch (value) {
+            case null -> null;
+            case byte[] bytes -> bytes.clone();
+            default -> throw notConvertible("BLOB", value);
         };
     }
 
@@ -108,6 +120,12 @@ public interface Conversion {
 
     /// A value that already has the asked type stays as it is, so a date leaves a row as a date without a zone on request.
     static <T> T as(Object value, Class<T> type) throws SQLException {
+        if (value instanceof byte[] bytes && type == byte[].class) {
+            return type.cast(bytes.clone());
+        }
+        if (value instanceof byte[] bytes && (type == java.sql.Blob.class || type == Object.class)) {
+            return type.cast(new SerialBlob(bytes));
+        }
         if (value == null || type.isInstance(value)) {
             return type.cast(value);
         }

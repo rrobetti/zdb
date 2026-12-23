@@ -180,6 +180,7 @@ public class Definitions {
             throw Reason.SECOND_PRIMARY_KEY.of(named.name());
         }
         named.keys().forEach(key -> rejectUnknownColumns(named, key.columns()));
+        named.keys().forEach(key -> rejectBinaryKey(named, key.columns()));
         var required = isNew ? withRequiredPrimaryKey(named) : named;
         required.keys().forEach(key -> rejectNullablePrimaryKey(required, key));
         var constraints = required.constraints().stream()
@@ -212,6 +213,13 @@ public class Definitions {
 
     static void rejectUnknownColumns(Table table, List<String> columnNames) {
         table.firstUnknownColumn(columnNames).ifPresent(column -> unknownConstraintColumn(table, column));
+    }
+
+    static void rejectBinaryKey(Table table, List<String> columnNames) {
+        if (columnNames.stream().map(table::column).flatMap(Optional::stream)
+                .anyMatch(column -> column.kind() == Column.Kind.LARGE_BINARY)) {
+            throw Reason.NOT_IMPLEMENTED.of("BLOB values in keys or indexes");
+        }
     }
 
     static void unknownConstraintColumn(Table table, String column) {
@@ -254,6 +262,7 @@ public class Definitions {
             return constraint;
         }
         rejectUnknownColumns(table, constraint.columns());
+        rejectBinaryKey(table, constraint.columns());
         var target = referencedTable(schema, table, constraint);
         var key = constraint.referencedColumns().isEmpty()
                 ? target.primaryKey().orElseThrow(() -> Reason.REFERENCED_TABLE_WITHOUT_PRIMARY_KEY
@@ -445,6 +454,7 @@ public class Definitions {
         var schema = changeableSchema(schemaName, "CREATE INDEX");
         var table = existingTable(schema, tableName, "CREATE INDEX");
         table.firstUnknownColumn(index.columns()).ifPresent(column -> unknownColumn(table, column));
+        rejectBinaryKey(table, index.columns());
         if (schema.tableWithIndex(index.name()).isPresent()) {
             throw Reason.ALREADY_IN.of("Index", index.name(), SCHEMA, schemaName);
         }

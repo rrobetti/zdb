@@ -106,7 +106,10 @@ public class Answering {
 
     public Answer answer(Question question) {
         var columns = header(question, null).stream().map(field -> new Answer.Column(field.name(), field.kind())).toList();
-        return new Answer(columns, rows(question, null));
+        var result = rows(question, null).stream()
+                .map(row -> row.stream().map(value -> value instanceof byte[] bytes ? bytes.clone() : value).toList())
+                .toList();
+        return new Answer(columns, result);
     }
 
     List<Field> header(Question question, Scope outer) {

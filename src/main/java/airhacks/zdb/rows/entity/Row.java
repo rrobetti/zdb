@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import airhacks.zdb.schema.control.Rejection.Reason;
 
 /// One entry of a table: a value per column, in the order of the columns. A column without a value holds `null`.
 public record Row(List<Object> values) {
@@ -31,6 +32,9 @@ public record Row(List<Object> values) {
     /// The values a key, an index or a foreign key compares. A row that lacks one of them shares its key with no row.
     public Optional<List<Object>> key(List<Integer> positions) {
         var key = positions.stream().map(this.values::get).toList();
+        if (key.stream().anyMatch(byte[].class::isInstance)) {
+            throw Reason.NOT_IMPLEMENTED.of("BLOB values in keys or unique indexes");
+        }
         return key.stream().allMatch(Objects::nonNull) ? Optional.of(key) : Optional.empty();
     }
 }

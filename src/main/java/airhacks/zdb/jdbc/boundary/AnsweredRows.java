@@ -157,6 +157,22 @@ public class AnsweredRows {
         return getString(findColumn(column));
     }
 
+    public byte[] getBytes(int column) throws SQLException {
+        return Conversion.bytes(value(column));
+    }
+
+    public byte[] getBytes(String column) throws SQLException {
+        return getBytes(findColumn(column));
+    }
+
+    public java.sql.Blob getBlob(int column) throws SQLException {
+        return Conversion.as(value(column), java.sql.Blob.class);
+    }
+
+    public java.sql.Blob getBlob(String column) throws SQLException {
+        return getBlob(findColumn(column));
+    }
+
     public int getInt(int column) throws SQLException {
         return Conversion.number(value(column)).intValue();
     }

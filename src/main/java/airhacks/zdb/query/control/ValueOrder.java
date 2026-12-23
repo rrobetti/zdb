@@ -57,6 +57,7 @@ public interface ValueOrder {
     /// Two values with the same identity count as one: in a group, among distinct rows and in a combination.
     static Object identity(Object value) {
         return switch (value) {
+            case byte[] _ -> throw Reason.NOT_COMPARABLE.of("BLOB", "BLOB");
             case String text -> text.stripTrailing();
             case Double floating when floating.isNaN() || floating.isInfinite() -> floating;
             case Number number -> decimal(number).stripTrailingZeros();
@@ -78,6 +79,7 @@ public interface ValueOrder {
             case LocalDate _ -> Kind.DATE;
             case LocalTime _ -> Kind.TIME;
             case LocalDateTime _ -> Kind.TIMESTAMP;
+            case byte[] _ -> Kind.LARGE_BINARY;
             case null, default -> null;
         };
     }
@@ -92,6 +94,7 @@ public interface ValueOrder {
             case LocalDate _ -> "DATE";
             case LocalTime _ -> "TIME";
             case LocalDateTime _ -> "TIMESTAMP";
+            case byte[] _ -> "BLOB";
             case null, default -> "NULL";
         };
     }

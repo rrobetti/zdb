@@ -272,6 +272,10 @@ public class SentStatement {
         give(mark, value);
     }
 
+    public void setBytes(int mark, byte[] value) throws SQLException {
+        give(mark, value);
+    }
+
     public void setInt(int mark, int value) throws SQLException {
         give(mark, value);
     }
