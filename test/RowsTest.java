@@ -333,6 +333,10 @@ static List<Case> changeRows() {
         new Case(R3_5, a(P), a("CREATE TABLE C (ID INT, P INT, CONSTRAINT F FOREIGN KEY (P) REFERENCES P (ID))"),
             a("INSERT INTO P VALUES (1, 'a')", 1), a("INSERT INTO C VALUES (1, 1)", 1), aRejected("UPDATE P SET ID = 2", NO_SUCH_ROW),
             shows("P", row(1L, "a")), a("DELETE FROM C", 1), a("UPDATE P SET ID = 2", 1), shows("P", row(2L, "a"))),
+        new Case(R3_5, a("CREATE TABLE R (ID INT PRIMARY KEY, P INT, "
+                + "CONSTRAINT SELF FOREIGN KEY (P) REFERENCES R (ID))"),
+            a("INSERT INTO R VALUES (1, NULL), (2, 1)", 2),
+            a("UPDATE R SET ID = ID + 1, P = P + 1", 2), shows("R", row(2L, null), row(3L, 2L))),
         new Case(R3_6, a(P), aRejected("UPDATE P SET NOPE = 1", "42X14"), aRejected("UPDATE P ID = 1", SYNTAX),
             aRejected("UPDATE P SET ID 1", SYNTAX), aRejected("UPDATE P SET NAME = 1", "42821")));
 }

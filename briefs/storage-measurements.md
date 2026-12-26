@@ -81,21 +81,22 @@ beside 500 unrelated children and verifies that none of those children are
 visited. These counts show the work grows with changed and matching rows;
 they are not timing or memory measurements.
 
+With 0, 100, and 1,000 unrelated foreign keys, individual inserts perform no
+database-wide reconciliation, unrelated relationship visits, or index
+rebuilds. Deleting 1,000, 2,000, and 10,000 parents with one cascading child
+each shows linear reverse-candidate and draft-delta visits; tests also roll the
+deletes back fully and to a savepoint. These are operation counts, not timing
+or memory measurements.
+
 No controlled PR #3 comparison or external benchmark was run for constraint
 indexes. Peak RSS, retained index memory, allocations, GC, and the 100,000
-constrained-row heap target remain unmeasured. The current environment had
-OpenJDK 27.0.1.1, not a Java 25 runtime. The earlier paging measurements above
-are not evidence of constraint-index speedup.
+constrained-row heap target remain unmeasured. The earlier paging measurements
+above are not evidence of constraint-index speedup.
 
 Unmet work includes randomized differential testing; the full matrix for
 type/equality edges, transactional DDL, recovery, savepoints, and concurrency;
 and counters for hash collisions/resizing and index undo. Existing tests cover
 the current INSERT/UPDATE/DELETE, cascade, rollback, recovery, and writer-role
 regressions, but do not replace that full matrix.
-
-Ordinary DML still reconciles constraint metadata across the database and
-searches unrelated foreign-key relationships. The existing counters do not
-measure that work or all child-delta processing, so they do not establish the
-requested scaling guarantees for many unrelated constraints or large cascades.
 
 [Back to reads and changes](incremental-storage.md)

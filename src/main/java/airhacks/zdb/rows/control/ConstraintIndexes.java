@@ -3,6 +3,7 @@ package airhacks.zdb.rows.control;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,116 +30,133 @@ final class ConstraintIndexes {
     }
 
     record ForeignSpec(String id, String name, String childTableId, String parentTableId, String parentIndexId,
-            List<Integer> childPositions, List<Integer> parentPositions, Constraint.RemovalRule removalRule) {
+            List<Integer> childPositions, List<Integer> parentPositions, Constraint.RemovalRule removalRule,
+            String childSchema, String childTable, Constraint constraint) {
     }
 
     static final class ExactIndex {
-        Spec spec;
-        final Map<List<Object>, StoredRows.RowId> entries = new HashMap<>();
+        final Spec spec;
+        final Map<List<Object>, StoredRows.RowId> entries;
 
         ExactIndex(Spec spec) {
+            this(spec, new HashMap<>());
+        }
+
+        ExactIndex(Spec spec, Map<List<Object>, StoredRows.RowId> entries) {
             this.spec = spec;
+            this.entries = entries;
         }
     }
 
     static final class ForeignIndex {
         final ForeignSpec spec;
-        final Map<List<Object>, Set<StoredRows.RowId>> entries = new HashMap<>();
+        final Map<List<Object>, Set<StoredRows.RowId>> entries;
 
         ForeignIndex(ForeignSpec spec) {
+            this(spec, new HashMap<>());
+        }
+
+        ForeignIndex(ForeignSpec spec, Map<List<Object>, Set<StoredRows.RowId>> entries) {
             this.spec = spec;
+            this.entries = entries;
         }
     }
 
-    final Map<String, ExactIndex> indexes = new HashMap<>();
-    final Map<String, ForeignIndex> foreignIndexes = new HashMap<>();
-    final Map<String, CheckExpression> checks = new HashMap<>();
+    Map<String, ExactIndex> indexes = new HashMap<>();
+    Map<String, ForeignIndex> foreignIndexes = new HashMap<>();
+    Map<String, CheckExpression> checks = new HashMap<>();
+    Map<String, List<ForeignIndex>> incoming = Map.of();
+    Map<String, List<ForeignIndex>> outgoing = Map.of();
     long lookups;
     long insertions;
     long removals;
     long rebuilds;
     long checkEvaluations;
     long reverseRowsVisited;
+    long reconciliations;
+    long reconciliationTables;
+    long reconciliationConstraints;
+    long relationshipVisits;
+    long deltaEntries;
 
     void reconcile(Definitions definitions, StoredRows rows, UnitOfWork unit) {
+        this.reconciliations++;
         var desired = new HashMap<String, Spec>();
-        definitions.schemas().stream().flatMap(schema -> schema.tables().values().stream())
-                .forEach(table -> specs(table).forEach(spec -> desired.put(spec.id(), spec)));
+        definitions.schemas().stream().flatMap(schema -> schema.tables().values().stream()).forEach(table -> {
+            this.reconciliationTables++;
+            this.reconciliationConstraints += table.keys().size() + table.indexes().size();
+            specs(table).forEach(spec -> desired.put(spec.id(), spec));
+        });
         var desiredForeign = foreignSpecs(definitions);
         var desiredChecks = new HashMap<String, String>();
-        definitions.schemas().stream().flatMap(schema -> schema.tables().values().stream())
-                .flatMap(table -> table.constraints().stream()).filter(constraint -> !constraint.isForeignKey())
-                .forEach(constraint -> desiredChecks.put(constraint.id(), constraint.check()));
-        for (var id : List.copyOf(this.indexes.keySet())) {
-            var existing = this.indexes.get(id);
-            var next = desired.get(id);
-            if (next != null && existing.spec.tableId().equals(next.tableId())
-                    && existing.spec.positions().equals(next.positions())) {
-                var previous = existing.spec;
-                existing.spec = next;
-                if (unit != null && !previous.equals(next)) {
-                    unit.onUndo(() -> existing.spec = previous);
-                }
-                desired.remove(id);
-                continue;
-            }
-            this.indexes.remove(id);
-            if (unit != null) {
-                unit.onUndo(() -> this.indexes.put(id, existing));
-            }
-        }
-        for (var spec : desired.values()) {
-            var index = build(spec, rows.view(spec.tableId(), unit));
-            this.indexes.put(spec.id(), index);
-            this.rebuilds++;
-            if (unit != null) {
-                unit.onUndo(() -> this.indexes.remove(spec.id()));
-            }
-        }
-        for (var id : List.copyOf(this.foreignIndexes.keySet())) {
-            var existing = this.foreignIndexes.get(id);
-            if (existing.spec.equals(desiredForeign.get(id))) {
-                desiredForeign.remove(id);
-                continue;
-            }
-            this.foreignIndexes.remove(id);
-            if (unit != null) {
-                unit.onUndo(() -> this.foreignIndexes.put(id, existing));
-            }
-        }
-        for (var spec : desiredForeign.values()) {
-            var index = build(spec, rows.view(spec.childTableId(), unit));
-            this.foreignIndexes.put(spec.id(), index);
-            this.rebuilds++;
-            if (unit != null) {
-                unit.onUndo(() -> this.foreignIndexes.remove(spec.id()));
-            }
-        }
-        for (var id : List.copyOf(this.checks.keySet())) {
-            var existing = this.checks.get(id);
-            if (existing.text().equals(desiredChecks.get(id))) {
-                desiredChecks.remove(id);
-                continue;
-            }
-            this.checks.remove(id);
-            if (unit != null) {
-                unit.onUndo(() -> this.checks.put(id, existing));
-            }
-        }
-        desiredChecks.forEach((id, text) -> {
-            var expression = QuestionReader.of(text).wholeExpression();
-            this.checks.put(id, new CheckExpression(text, expression, rowLocal(expression)));
-            if (unit != null) {
-                unit.onUndo(() -> this.checks.remove(id));
-            }
+        definitions.schemas().stream().flatMap(schema -> schema.tables().values().stream()).forEach(table -> {
+            this.reconciliationTables++;
+            this.reconciliationConstraints += table.constraints().size();
+            table.constraints().stream().filter(constraint -> !constraint.isForeignKey())
+                    .forEach(constraint -> desiredChecks.put(constraint.id(), constraint.check()));
         });
+        var nextIndexes = new HashMap<String, ExactIndex>();
+        for (var spec : desired.values()) {
+            var old = this.indexes.get(spec.id());
+            if (old != null && old.spec.tableId().equals(spec.tableId())
+                    && old.spec.positions().equals(spec.positions())) {
+                nextIndexes.put(spec.id(), new ExactIndex(spec, old.entries));
+            } else {
+                nextIndexes.put(spec.id(), build(spec, rows.view(spec.tableId(), unit)));
+                this.rebuilds++;
+            }
+        }
+        var nextForeign = new LinkedHashMap<String, ForeignIndex>();
+        var nextIncoming = new HashMap<String, List<ForeignIndex>>();
+        var nextOutgoing = new HashMap<String, List<ForeignIndex>>();
+        for (var spec : desiredForeign.values()) {
+            var old = this.foreignIndexes.get(spec.id());
+            ForeignIndex index;
+            if (old != null && old.spec.childTableId().equals(spec.childTableId())
+                    && old.spec.childPositions().equals(spec.childPositions())) {
+                index = new ForeignIndex(spec, old.entries);
+            } else {
+                index = build(spec, rows.view(spec.childTableId(), unit));
+                this.rebuilds++;
+            }
+            nextForeign.put(spec.id(), index);
+            nextIncoming.computeIfAbsent(spec.parentTableId(), _ -> new ArrayList<>()).add(index);
+            nextOutgoing.computeIfAbsent(spec.childTableId(), _ -> new ArrayList<>()).add(index);
+        }
+        var nextChecks = new HashMap<String, CheckExpression>();
+        desiredChecks.forEach((id, text) -> {
+            var old = this.checks.get(id);
+            nextChecks.put(id, old != null && old.text().equals(text) ? old : compileCheck(text));
+        });
+        var oldIndexes = this.indexes;
+        var oldForeign = this.foreignIndexes;
+        var oldChecks = this.checks;
+        var oldIncoming = this.incoming;
+        var oldOutgoing = this.outgoing;
+        if (unit != null) {
+            unit.onUndo(() -> {
+                this.indexes = oldIndexes;
+                this.foreignIndexes = oldForeign;
+                this.checks = oldChecks;
+                this.incoming = oldIncoming;
+                this.outgoing = oldOutgoing;
+            });
+        }
+        this.indexes = nextIndexes;
+        this.foreignIndexes = nextForeign;
+        this.checks = nextChecks;
+        this.incoming = nextIncoming;
+        this.outgoing = nextOutgoing;
     }
 
     CheckExpression check(Constraint constraint) {
-        return this.checks.computeIfAbsent(constraint.id(), _ -> {
-            var expression = QuestionReader.of(constraint.check()).wholeExpression();
-            return new CheckExpression(constraint.check(), expression, rowLocal(expression));
-        });
+        var existing = this.checks.get(constraint.id());
+        return existing != null && existing.text().equals(constraint.check()) ? existing : compileCheck(constraint.check());
+    }
+
+    static CheckExpression compileCheck(String text) {
+        var expression = QuestionReader.of(text).wholeExpression();
+        return new CheckExpression(text, expression, rowLocal(expression));
     }
 
     static boolean rowLocal(Expression expression) {
@@ -187,19 +205,25 @@ final class ConstraintIndexes {
         return new Spec(id, table.id(), table.name(), name, positions);
     }
 
-    static Map<String, ForeignSpec> foreignSpecs(Definitions definitions) {
-        var specs = new HashMap<String, ForeignSpec>();
-        definitions.schemas().forEach(schema -> schema.tables().values().forEach(child -> child.constraints().stream()
+    Map<String, ForeignSpec> foreignSpecs(Definitions definitions) {
+        var specs = new LinkedHashMap<String, ForeignSpec>();
+        definitions.schemas().forEach(schema -> schema.tables().values().forEach(child -> {
+            this.reconciliationTables++;
+            this.reconciliationConstraints += child.constraints().size();
+            child.constraints().stream()
                 .filter(Constraint::isForeignKey).forEach(foreignKey -> {
                     var parentSchema = definitions.schema(foreignKey.referencedSchema());
-                    var parent = parentSchema.tables().get(foreignKey.referencedTable());
+                    var parent = java.util.Objects.requireNonNull(parentSchema.tables().get(foreignKey.referencedTable()),
+                            "Missing referenced table: " + foreignKey.referencedTable());
                     var parentKey = parent.keyOver(foreignKey.referencedColumns()).orElseThrow();
                     var childPositions = foreignKey.columns().stream().map(column -> child.position(column) - 1).toList();
                     var parentPositions = foreignKey.referencedColumns().stream()
                             .map(column -> parent.position(column) - 1).toList();
                     specs.put(foreignKey.id(), new ForeignSpec(foreignKey.id(), foreignKey.name(), child.id(), parent.id(),
-                            parentKey.id(), childPositions, parentPositions, foreignKey.removalRule()));
-                })));
+                            parentKey.id(), childPositions, parentPositions, foreignKey.removalRule(),
+                            schema.name(), child.name(), foreignKey));
+                });
+        }));
         return specs;
     }
 
@@ -231,11 +255,12 @@ final class ConstraintIndexes {
         for (var spec : keys) {
             var index = this.indexes.get(spec.id());
             if (index == null) {
-                continue;
+                throw new IllegalStateException("Missing constraint index: " + spec.id());
             }
             var moving = new HashSet<StoredRows.RowId>();
             var additions = new HashMap<List<Object>, StoredRows.RowId>();
             for (var change : changes) {
+                this.deltaEntries++;
                 var oldKey = change.previous() == null ? null : change.previous().key(spec.positions()).orElse(null);
                 var newKey = change.next() == null ? null : change.next().key(spec.positions()).orElse(null);
                 if (oldKey != null && !java.util.Objects.equals(oldKey, newKey)) {
@@ -243,6 +268,7 @@ final class ConstraintIndexes {
                 }
             }
             for (var change : changes) {
+                this.deltaEntries++;
                 var oldKey = change.previous() == null ? null : change.previous().key(spec.positions()).orElse(null);
                 var newKey = change.next() == null ? null : change.next().key(spec.positions()).orElse(null);
                 if (java.util.Objects.equals(oldKey, newKey)) {
@@ -268,11 +294,12 @@ final class ConstraintIndexes {
         for (var spec : specs(table)) {
             var index = this.indexes.get(spec.id());
             if (index == null) {
-                continue;
+                throw new IllegalStateException("Missing constraint index: " + spec.id());
             }
             var removals = new ArrayList<Map.Entry<List<Object>, StoredRows.RowId>>();
             var additions = new ArrayList<Map.Entry<List<Object>, StoredRows.RowId>>();
             for (var change : changes) {
+                this.deltaEntries++;
                 var oldKey = change.previous() == null ? null : change.previous().key(spec.positions()).orElse(null);
                 var newKey = change.next() == null ? null : change.next().key(spec.positions()).orElse(null);
                 if (java.util.Objects.equals(oldKey, newKey)) {
@@ -303,14 +330,17 @@ final class ConstraintIndexes {
                 });
             }
         }
-        this.foreignIndexes.values().stream().filter(index -> index.spec.childTableId().equals(table.id()))
-                .forEach(index -> applyForeignDelta(unit, index, changes));
+        for (var index : this.outgoing.getOrDefault(table.id(), List.of())) {
+            this.relationshipVisits++;
+            applyForeignDelta(unit, index, changes);
+        }
     }
 
     void applyForeignDelta(UnitOfWork unit, ForeignIndex index, List<Change> changes) {
         var removals = new ArrayList<Map.Entry<List<Object>, StoredRows.RowId>>();
         var additions = new ArrayList<Map.Entry<List<Object>, StoredRows.RowId>>();
         for (var change : changes) {
+            this.deltaEntries++;
             var oldKey = change.previous() == null ? null : change.previous().key(index.spec.childPositions()).orElse(null);
             var newKey = change.next() == null ? null : change.next().key(index.spec.childPositions()).orElse(null);
             if (java.util.Objects.equals(oldKey, newKey)) {

@@ -50,6 +50,7 @@ public interface Places {
         var definitions = new Definitions();
         var storedRows = new StoredRows();
         confirmedState(entries).restoreInto(definitions, storedRows);
+        storedRows.follow(definitions);
         var whole = new Entry(JournalFile.CHANGE, Change.whole(definitions, storedRows).encoded());
         file.write(List.of(whole, Entry.of(JournalFile.START)));
         var work = RunningWork.configured();

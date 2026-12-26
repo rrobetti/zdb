@@ -184,6 +184,11 @@ safe to compute from one row are parsed once and checked only for changed
 rows. Expressions that may depend on other rows or the current time still
 use the full-table check.
 
+Indexes are initialized when the database starts or recovers, and reconciled
+when their schema definitions change, not on every write. Ordered lookups
+by table ID find incoming and outgoing foreign keys without searching unrelated
+tables. Schema and index metadata roll back together.
+
 ```mermaid
 flowchart LR
     D["Changed row slots"] --> U["Exact key maps"]

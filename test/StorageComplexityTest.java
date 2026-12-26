@@ -9,6 +9,95 @@ void main() throws Exception {
     incrementalCommits();
     primaryKeyMembershipIsIncremental();
     foreignKeyLookupsAreTargeted();
+    for (var unrelated : List.of(0, 100, 1_000)) {
+        unrelatedConstraints(unrelated);
+    }
+    long perThousand = 0;
+    for (var size : List.of(1_000, 2_000, 10_000)) {
+        var visits = cascadingDeletes(size);
+        if (perThousand == 0) {
+            perThousand = visits;
+        } else {
+            equal("cascade delta scaling", perThousand * size, visits * 1_000);
+        }
+    }
+}
+
+void unrelatedConstraints(int count) throws Exception {
+    var databases = new Databases();
+    var name = "complexity-unrelated-" + count;
+    var running = databases.startDatabase(name).running();
+    try (var connection = DriverManager.getConnection("jdbc:zdb:memory:" + name);
+            var statement = connection.createStatement()) {
+        statement.executeUpdate("CREATE TABLE TARGET (ID INT PRIMARY KEY)");
+        statement.executeUpdate("CREATE TABLE OTHER_PARENT (ID INT PRIMARY KEY)");
+        for (var index = 0; index < count; index++) {
+            statement.executeUpdate("CREATE TABLE U" + index + " (ID INT PRIMARY KEY, P INT, CONSTRAINT F"
+                    + index + " FOREIGN KEY (P) REFERENCES OTHER_PARENT (ID))");
+        }
+        var before = running.storedRows().statistics();
+        for (var index = 0; index < 10; index++) {
+            statement.executeUpdate("INSERT INTO TARGET VALUES (" + index + ")");
+        }
+        var after = running.storedRows().statistics();
+        equal("DML reconciliations", 0L, after.indexReconciliations() - before.indexReconciliations());
+        equal("DML reconciliation tables", 0L, after.reconciliationTables() - before.reconciliationTables());
+        equal("DML reconciliation definitions", 0L, after.reconciliationConstraints() - before.reconciliationConstraints());
+        equal("DML unrelated relationship visits", 0L, after.relationshipVisits() - before.relationshipVisits());
+        equal("DML index rebuilds", 0L, after.constraintIndexRebuilds() - before.constraintIndexRebuilds());
+        equal("DML exact lookups", 10L, after.exactKeyLookups() - before.exactKeyLookups());
+    } finally {
+        databases.stopDatabase(running);
+    }
+}
+
+long cascadingDeletes(int count) throws Exception {
+    var databases = new Databases();
+    var name = "complexity-cascade-" + count;
+    var running = databases.startDatabase(name).running();
+    try (var connection = DriverManager.getConnection("jdbc:zdb:memory:" + name);
+            var statement = connection.createStatement()) {
+        statement.executeUpdate("CREATE TABLE P (ID INT PRIMARY KEY)");
+        statement.executeUpdate("CREATE TABLE C (ID INT PRIMARY KEY, P INT, "
+                + "CONSTRAINT FK FOREIGN KEY (P) REFERENCES P (ID) ON DELETE CASCADE)");
+        connection.setAutoCommit(false);
+        for (var start = 0; start < count; start += 1_000) {
+            var parents = new StringJoiner(", ", "INSERT INTO P VALUES ", "");
+            var children = new StringJoiner(", ", "INSERT INTO C VALUES ", "");
+            for (var id = start; id < Math.min(start + 1_000, count); id++) {
+                parents.add("(" + id + ")");
+                children.add("(" + id + ", " + id + ")");
+            }
+            statement.executeUpdate(parents.toString());
+            statement.executeUpdate(children.toString());
+        }
+        connection.commit();
+        var savepoint = connection.setSavepoint("BEFORE_DELETE");
+        var before = running.storedRows().statistics();
+        equal("deleted parents", count, statement.executeUpdate("DELETE FROM P"));
+        var after = running.storedRows().statistics();
+        equal("reverse candidates", 3L * count, after.reverseRowsVisited() - before.reverseRowsVisited());
+        equal("cascade reconciliations", 0L, after.indexReconciliations() - before.indexReconciliations());
+        equal("cascade rebuilds", 0L, after.constraintIndexRebuilds() - before.constraintIndexRebuilds());
+        var visits = after.deltaEntriesExamined() - before.deltaEntriesExamined();
+        if (visits > 40L * count) {
+            throw new AssertionError("cascade delta work not linear: " + count + " rows, " + visits + " visits");
+        }
+        connection.rollback(savepoint);
+        try (var rows = statement.executeQuery("SELECT COUNT(*) FROM C")) {
+            rows.next();
+            equal("savepoint restores children", count, rows.getLong(1));
+        }
+        statement.executeUpdate("DELETE FROM P");
+        connection.rollback();
+        try (var rows = statement.executeQuery("SELECT COUNT(*) FROM C")) {
+            rows.next();
+            equal("rollback restores children", count, rows.getLong(1));
+        }
+        return visits;
+    } finally {
+        databases.stopDatabase(running);
+    }
 }
 
 void foreignKeyLookupsAreTargeted() throws Exception {

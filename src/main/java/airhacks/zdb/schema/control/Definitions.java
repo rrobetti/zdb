@@ -37,6 +37,7 @@ public class Definitions {
     volatile ExistingRows existingRows = (_, _, _, _) -> {};
     volatile BiConsumer<UnitOfWork, String> removedRows = (_, _) -> {};
     volatile BiConsumer<UnitOfWork, Definitions> constraintIndexesChanged = (_, _) -> {};
+    boolean constraintIndexesAttached;
 
     public Definitions() {
         var builtIn = new Schema(BUILT_IN_SCHEMA);
@@ -344,8 +345,12 @@ public class Definitions {
     }
 
     /// Lets row storage reconcile database-owned exact indexes after a constraint definition changes.
-    public void constraintIndexesChangedWith(BiConsumer<UnitOfWork, Definitions> changed) {
+    public synchronized void constraintIndexesChangedWith(BiConsumer<UnitOfWork, Definitions> changed) {
+        if (this.constraintIndexesAttached) {
+            throw new IllegalStateException("Definitions already have constraint indexes");
+        }
         this.constraintIndexesChanged = changed;
+        this.constraintIndexesAttached = true;
     }
 
     static void columnExists(Schema schema, Table table, String column) {
@@ -462,6 +467,7 @@ public class Definitions {
         }
         changing(unit);
         schema.keep(table.withRenamedIndex(indexName, newName));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     public void removeTable(UnitOfWork unit, String schemaName, String tableName) {

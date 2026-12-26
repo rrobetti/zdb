@@ -95,6 +95,39 @@ void main() throws Exception {
     }
     selfReferences();
     persistentSelfReference();
+    failedIndexInitialization();
+}
+
+void failedIndexInitialization() {
+    var definitions = new airhacks.zdb.schema.control.Definitions();
+    var schema = new airhacks.zdb.schema.boundary.SchemaStatements(definitions);
+    var unit = new airhacks.zdb.transactions.entity.UnitOfWork();
+    schema.defineTable(unit, "CREATE TABLE T (ID INT PRIMARY KEY)");
+    unit.finish();
+    var table = definitions.schema("APP").tables().get("T");
+    var stored = new StoredRows();
+    stored.restore(Map.of(table.id(), List.of(Row.of(1L), Row.of(1L))), Map.of());
+    try {
+        stored.follow(definitions);
+        throw new AssertionError("duplicate keys must prevent initialization");
+    } catch (airhacks.zdb.schema.control.Rejection expected) {
+        equal("23505", expected.sqlState());
+    }
+    stored.restore(Map.of(table.id(), List.of(Row.of(1L))), Map.of());
+    stored.follow(definitions);
+    try {
+        new StoredRows().follow(definitions);
+        throw new AssertionError("a second row store must not replace the index listener");
+    } catch (IllegalStateException expected) {
+        equal("Definitions already have constraint indexes", expected.getMessage());
+    }
+    var statements = new airhacks.zdb.rows.boundary.RowStatements(definitions, stored);
+    try {
+        statements.addRows(new airhacks.zdb.transactions.entity.UnitOfWork(), "INSERT INTO T VALUES (1)");
+        throw new AssertionError("initialized index failed to reject a duplicate");
+    } catch (airhacks.zdb.schema.control.Rejection expected) {
+        equal("23505", expected.sqlState());
+    }
 }
 
 void selfReferences() throws Exception {

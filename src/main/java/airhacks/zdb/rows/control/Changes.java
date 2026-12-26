@@ -49,8 +49,6 @@ public class Changes {
         this.stored = stored;
         stored.follow(definitions);
         definitions.checkExistingRowsWith(this::requireFitting);
-        definitions.discardRemovedRowsWith(stored::discard);
-        definitions.constraintIndexesChangedWith(stored::reconcileConstraintIndexes);
     }
 
     /// From now on an unqualified name in a statement refers to this schema.
@@ -147,7 +145,6 @@ public class Changes {
             unit.reserveWriterRole();
             this.unit = unit;
             this.visible = Changes.this.definitions.seenBy(unit);
-            Changes.this.stored.reconcileConstraintIndexes(unit, this.visible);
             this.answering = Answering.of(Changes.this.definitions, Changes.this.stored, unit, Changes.this.values)
                     .in(Changes.this.currentSchema);
         }
@@ -266,6 +263,7 @@ public class Changes {
             }
 
             List<ConstraintIndexes.Change> indexChanges() {
+                Changes.this.stored.constraintIndexes.deltaEntries += this.changes.size();
                 return this.changes.entrySet().stream()
                         .map(entry -> new ConstraintIndexes.Change(entry.getKey(), this.base.get(entry.getKey()),
                                 get(entry.getKey())))
@@ -507,10 +505,8 @@ public class Changes {
     void followRemoval(Draft draft, Reference reference, Target parent, List<Row> removed) {
         var foreignKey = reference.foreignKey();
         var child = reference.child();
-        var foreignIndex = this.stored.constraintIndexes.foreignIndexes.get(foreignKey.id());
-        if (foreignIndex == null) {
-            return;
-        }
+        var foreignIndex = java.util.Objects.requireNonNull(this.stored.constraintIndexes.foreignIndexes.get(foreignKey.id()),
+                "Missing foreign-key index: " + foreignKey.id());
         var spec = foreignIndex.spec;
         var removedKeys = keys(removed, spec.parentPositions());
         switch (foreignKey.removalRule()) {
@@ -594,14 +590,17 @@ public class Changes {
         return Outcome.withoutNote(0);
     }
 
-    static List<Reference> references(Definitions visible, Target parent) {
-        return visible.schemas().stream().flatMap(schema -> references(schema, parent)).toList();
-    }
-
-    static Stream<Reference> references(Schema schema, Target parent) {
-        return schema.tables().values().stream().flatMap(table -> table.constraints().stream()
-                .filter(constraint -> constraint.pointsTo(parent.schema().name(), parent.table().name()))
-                .map(constraint -> new Reference(new Target(schema, table), constraint)));
+    List<Reference> references(Definitions visible, Target parent) {
+        var indexes = this.stored.constraintIndexes;
+        var incoming = indexes.incoming.getOrDefault(parent.table().id(), List.of());
+        indexes.relationshipVisits += incoming.size();
+        return incoming.stream().map(index -> {
+            var spec = index.spec;
+            var schema = visible.schema(spec.childSchema());
+            var table = java.util.Objects.requireNonNull(schema.tables().get(spec.childTable()),
+                    "Missing foreign-key child table: " + spec.childTable());
+            return new Reference(new Target(schema, table), spec.constraint());
+        }).toList();
     }
 
     static Set<List<Object>> keys(List<Row> rows, List<Integer> positions) {
@@ -619,7 +618,10 @@ public class Changes {
             target.table().constraints().stream().filter(constraint -> !constraint.isForeignKey())
                     .forEach(check -> requireCheck(draft, target, check));
             target.table().constraints().stream().filter(Constraint::isForeignKey)
-                    .forEach(foreignKey -> requireReferenced(draft, new Reference(target, foreignKey), statementTarget, operation));
+                    .forEach(foreignKey -> {
+                        this.stored.constraintIndexes.relationshipVisits++;
+                        requireReferenced(draft, new Reference(target, foreignKey), statementTarget, operation);
+                    });
             references(draft.visible, target)
                     .forEach(reference -> requireReferenced(draft, reference, statementTarget, operation));
         }
@@ -633,6 +635,7 @@ public class Changes {
             var scope = target.scope(target.table().name());
             var calculation = draft.answering.calculation();
             for (var change : changed.indexChanges()) {
+                this.stored.constraintIndexes.deltaEntries++;
                 if (change.next() != null) {
                     this.stored.checkEvaluated();
                     if (Boolean.FALSE.equals(calculation.value(compiled.expression(), scope.with(change.next().values())))) {
@@ -659,16 +662,15 @@ public class Changes {
 
     void requireReferenced(Draft draft, Reference reference, Target statementTarget, String operation) {
         var foreignKey = reference.foreignKey();
-        var foreignIndex = this.stored.constraintIndexes.foreignIndexes.get(foreignKey.id());
-        if (foreignIndex == null) {
-            return;
-        }
+        var foreignIndex = java.util.Objects.requireNonNull(this.stored.constraintIndexes.foreignIndexes.get(foreignKey.id()),
+                "Missing foreign-key index: " + foreignKey.id());
         var spec = foreignIndex.spec;
         var childChanges = draft.changed.get(spec.childTableId());
         var parentChanges = draft.changed.get(spec.parentTableId());
         var parentView = parentView(parentChanges, spec);
         if (childChanges != null) {
             for (var change : childChanges.indexChanges()) {
+                this.stored.constraintIndexes.deltaEntries++;
                 if (change.next() == null) {
                     continue;
                 }
@@ -687,6 +689,7 @@ public class Changes {
             return;
         }
         for (var change : parentChanges.indexChanges()) {
+            this.stored.constraintIndexes.deltaEntries++;
             var oldKey = change.previous() == null ? Optional.<List<Object>>empty()
                     : change.previous().key(spec.parentPositions());
             var newKey = change.next() == null ? Optional.<List<Object>>empty()
@@ -712,6 +715,7 @@ public class Changes {
         var changes = new HashMap<Long, ConstraintIndexes.Change>();
         var keys = new HashSet<List<Object>>();
         for (var change : changed.indexChanges()) {
+            this.stored.constraintIndexes.deltaEntries++;
             changes.put(change.slot(), change);
             if (change.next() != null) {
                 change.next().key(foreignKey.parentPositions()).ifPresent(keys::add);
