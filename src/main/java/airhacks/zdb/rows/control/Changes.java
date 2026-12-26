@@ -541,14 +541,6 @@ public class Changes {
     Set<Long> childSlots(Draft draft, ConstraintIndexes.ForeignSpec foreignKey, List<Object> key) {
         var slots = this.stored.referencingRows(foreignKey.id(), key).stream()
                 .map(StoredRows.RowId::slot).collect(Collectors.toCollection(HashSet::new));
-        var changed = draft.changed.get(foreignKey.childTableId());
-        if (changed != null) {
-            changed.indexChanges().stream()
-                    .filter(change -> change.next() != null)
-                    .filter(change -> change.next().key(foreignKey.childPositions()).filter(key::equals).isPresent())
-                    .map(ConstraintIndexes.Change::slot)
-                    .forEach(slots::add);
-        }
         return slots;
     }
 
