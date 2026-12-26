@@ -134,6 +134,63 @@ pages and checking the condition on each row, not by using an index to jump
 to a page. An update then uses each matching row's slot to find and change
 the right page.
 
+## Constraint checks
+
+Before, every write rebuilt key sets and scanned referencing rows. Ten
+thousand separate inserts could examine about 50 million earlier keys.
+Now exact hash maps check primary keys, UNIQUE constraints, and unique SQL
+indexes. Each entry points to a stable row ID; it does not keep another copy
+of the row. Foreign keys use the parent's exact key map, and parent changes
+use a reverse map to find only child row IDs that refer to that key.
+
+The maps belong to the database. The existing one-writer rule protects them;
+each row and map change adds a small undo action to the same transaction.
+Savepoint rollback reverses only later actions. CHECK expressions that are
+safe to compute from one row are parsed once and checked only for changed
+rows. Expressions that may depend on other rows or the current time still
+use the full-table check.
+
+```mermaid
+flowchart LR
+    D["Changed row slots"] --> U["Exact key maps"]
+    D --> F["Parent key lookup"]
+    D --> C["Changed-row CHECK"]
+    F --> R["Reverse map: matching child row IDs"]
+    U --> A["Apply row and map changes"]
+    C --> A
+    R --> A
+    A --> X["Transaction undo"]
+```
+
+### INSERT with a primary and foreign key
+
+```mermaid
+flowchart TD
+    A["INSERT"] --> B["Take database writer role"]
+    B --> C["Check primary key in exact map"]
+    C --> D["Find parent key in exact map"]
+    D --> E["Check row-local CHECK"]
+    E --> F["Write row slot and index entries"]
+    F --> G["Register undo; commit or rollback"]
+```
+
+Rollback to a savepoint uses the same undo stack as row storage:
+
+```mermaid
+flowchart LR
+    A["Earlier row and index changes"] --> S["Savepoint position"]
+    S --> B["Later row and index changes"]
+    B --> R["Rollback to savepoint"]
+    R --> S
+    S --> C["Keep earlier changes"]
+```
+
+The indexes use `StoredRows.RowId` so equal row values remain distinct. The
+current `Row.key()` equality is unchanged; BLOB keys are still rejected.
+These are constraint indexes only: SELECT and other query predicates still
+scan rows. See [measurements and remaining limits](storage-measurements.md)
+for deterministic work counts and benchmark status.
+
 ## More
 
 - [Previous design and its problems](storage-before-paging.md)
@@ -144,5 +201,6 @@ the right page.
 
 - [Writer role and publication](../src/main/java/airhacks/zdb/transactions/control/RunningWork.java)
 - [Changes and validation](../src/main/java/airhacks/zdb/rows/control/Changes.java)
+- [Constraint indexes](../src/main/java/airhacks/zdb/rows/control/ConstraintIndexes.java)
 - [Pages and undo](../src/main/java/airhacks/zdb/rows/control/StoredRows.java)
 - [Journal](../src/main/java/airhacks/zdb/recovery/control/StoredJournal.java)
