@@ -143,6 +143,40 @@ indexes. Each entry points to a stable row ID; it does not keep another copy
 of the row. Foreign keys use the parent's exact key map, and parent changes
 use a reverse map to find only child row IDs that refer to that key.
 
+### A small example
+
+Imagine a parent table `P` and a child table `C`:
+
+```sql
+CREATE TABLE P (ID INT PRIMARY KEY);
+CREATE TABLE C (ID INT PRIMARY KEY, P_ID INT,
+    CONSTRAINT F FOREIGN KEY (P_ID) REFERENCES P (ID));
+INSERT INTO P VALUES (1);
+INSERT INTO C VALUES (10, 1), (11, 1);
+```
+
+Alongside the rows, ZDB keeps lookups like these (the row labels below stand
+for internal row IDs, not copies of the rows):
+
+| Lookup | Key | Points to |
+|---|---|---|
+| `P` primary key | `1` | parent row `1` |
+| `C` primary key | `10` or `11` | the corresponding child row |
+| `C` foreign key, in reverse | `1` | child rows `10` and `11` |
+
+If another parent with ID `1` is inserted, ZDB finds `1` in the parent
+lookup and rejects the duplicate. If a child references parent `2`, ZDB
+looks for `2` in the parent lookup and rejects the insert if it is absent.
+If parent `1` is deleted, the reverse lookup finds its two children so ZDB
+can apply the foreign key's delete rule; here, the delete is rejected while
+they still reference it.
+
+When a write succeeds, ZDB updates the affected lookup entries as well as
+the rows. A rollback or savepoint rollback reverses both together. The
+lookups are for constraint checks, not for speeding up ordinary SELECTs.
+
+### Keeping the lookups in step
+
 The maps belong to the database. The existing one-writer rule protects them;
 each row and map change adds a small undo action to the same transaction.
 Savepoint rollback reverses only later actions. CHECK expressions that are
