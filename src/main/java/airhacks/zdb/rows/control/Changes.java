@@ -690,14 +690,7 @@ public class Changes {
             if (oldKey.isEmpty() || oldKey.equals(newKey)) {
                 continue;
             }
-            var children = new HashSet<>(this.stored.referencingRows(foreignKey.id(), oldKey.get()));
-            if (childChanges != null) {
-                childChanges.indexChanges().stream()
-                        .filter(childChange -> childChange.next() != null)
-                        .filter(childChange -> childChange.next().key(spec.childPositions()).filter(oldKey.get()::equals).isPresent())
-                        .map(childChange -> new StoredRows.RowId(spec.childTableId(), childChange.slot()))
-                        .forEach(children::add);
-            }
+            var children = this.stored.referencingRows(foreignKey.id(), oldKey.get());
             for (var childId : children) {
                 var row = draft.row(reference.child(), childId.slot());
                 if (row != null && row.key(spec.childPositions()).filter(oldKey.get()::equals).isPresent()
