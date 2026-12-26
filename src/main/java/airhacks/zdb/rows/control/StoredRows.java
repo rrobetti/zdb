@@ -34,6 +34,7 @@ public class StoredRows {
     long undoRecords;
     long undoPayloadRows;
     long fullTableMaterializations;
+    final ConstraintIndexes constraintIndexes = new ConstraintIndexes();
 
     /// Slot numbers are scoped by the table's non-reusable identifier.
     public record RowId(String tableId, long slot) {
@@ -48,7 +49,8 @@ public class StoredRows {
     /// Counts copied storage work cumulatively and retained undo/editor state for the active writer.
     public record Statistics(long createdPages, long copiedPages, long copiedRowReferences, long copiedDirectoryNodes,
             long retainedPageVersions, long undoRecords, long undoPayloadRows, long fullTableMaterializations,
-            int committedTables, int allocatedTableIds) {
+            int committedTables, int allocatedTableIds, long exactKeyLookups, long exactKeyInsertions,
+            long exactKeyRemovals, long constraintIndexRebuilds, long checkEvaluations, long reverseRowsVisited) {
     }
 
     public StoredRows() {
@@ -79,11 +81,46 @@ public class StoredRows {
             retained += editor.pages.size();
         }
         return new Statistics(created, copied, references, directory, retained, this.undoRecords, this.undoPayloadRows,
-                this.fullTableMaterializations, this.confirmed.size(), this.nextSlots.size());
+                this.fullTableMaterializations, this.confirmed.size(), this.nextSlots.size(),
+                this.constraintIndexes.lookups, this.constraintIndexes.insertions, this.constraintIndexes.removals,
+                this.constraintIndexes.rebuilds, this.constraintIndexes.checkEvaluations,
+                this.constraintIndexes.reverseRowsVisited);
     }
 
     void follow(Definitions definitions) {
         this.definitions = definitions;
+    }
+
+    void reconcileConstraintIndexes(UnitOfWork unit, Definitions definitions) {
+        this.constraintIndexes.reconcile(definitions, this, unit);
+    }
+
+    void requireValidConstraintDelta(Table table, List<ConstraintIndexes.Change> changes) {
+        this.constraintIndexes.requireValidDelta(table, changes);
+    }
+
+    void applyConstraintDelta(UnitOfWork unit, Table table, List<ConstraintIndexes.Change> changes) {
+        this.constraintIndexes.apply(unit, table, changes);
+    }
+
+    RowId exactOwner(String indexId, List<Object> key) {
+        var index = this.constraintIndexes.indexes.get(indexId);
+        return index == null ? null : index.entries.get(key);
+    }
+
+    void exactKeyLookup() {
+        this.constraintIndexes.lookups++;
+    }
+
+    Set<RowId> referencingRows(String foreignKeyId, List<Object> key) {
+        var index = this.constraintIndexes.foreignIndexes.get(foreignKeyId);
+        var rows = index == null ? Set.<RowId>of() : index.entries.getOrDefault(key, Set.of());
+        this.constraintIndexes.reverseRowsVisited += rows.size();
+        return rows;
+    }
+
+    void checkEvaluated() {
+        this.constraintIndexes.checkEvaluations++;
     }
 
     public RowStorage.View view(Table table, UnitOfWork viewer) {

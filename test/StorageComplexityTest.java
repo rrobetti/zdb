@@ -7,6 +7,68 @@ void main() throws Exception {
     }
     insertion(100_000, true);
     incrementalCommits();
+    primaryKeyMembershipIsIncremental();
+    foreignKeyLookupsAreTargeted();
+}
+
+void foreignKeyLookupsAreTargeted() throws Exception {
+    var databases = new Databases();
+    var name = "complexity-foreign-key";
+    var running = databases.startDatabase(name).running();
+    try (var connection = DriverManager.getConnection("jdbc:zdb:memory:" + name);
+            var statement = connection.createStatement();
+            var child = connection.prepareStatement("INSERT INTO C VALUES (?, 1)")) {
+        statement.executeUpdate("CREATE TABLE P (ID INT PRIMARY KEY)");
+        statement.executeUpdate("CREATE TABLE C (ID INT PRIMARY KEY, P INT, "
+                + "CONSTRAINT FK FOREIGN KEY (P) REFERENCES P (ID) ON DELETE CASCADE)");
+        statement.executeUpdate("INSERT INTO P VALUES (1), (2)");
+        for (var row = 0; row < 500; row++) {
+            child.setInt(1, row);
+            child.executeUpdate();
+        }
+        var before = running.storedRows().statistics().reverseRowsVisited();
+        statement.executeUpdate("DELETE FROM P WHERE ID = 2");
+        var unreferenced = running.storedRows().statistics().reverseRowsVisited();
+        equal("unrelated child rows visited", 0L, unreferenced - before);
+        statement.executeUpdate("DELETE FROM P WHERE ID = 1");
+        var referenced = running.storedRows().statistics().reverseRowsVisited();
+        if (referenced - unreferenced < 500) {
+            throw new AssertionError("reverse index did not visit the affected children: "
+                    + (referenced - unreferenced));
+        }
+        try (var result = statement.executeQuery("SELECT COUNT(*) FROM C")) {
+            result.next();
+            equal("cascaded child rows", 0L, result.getLong(1));
+        }
+    } finally {
+        databases.stopDatabase(running);
+    }
+}
+
+void primaryKeyMembershipIsIncremental() throws Exception {
+    var databases = new Databases();
+    var name = "complexity-primary-key";
+    var running = databases.startDatabase(name).running();
+    try (var connection = DriverManager.getConnection("jdbc:zdb:memory:" + name);
+            var statement = connection.createStatement();
+            var insert = connection.prepareStatement("INSERT INTO T VALUES (?)")) {
+        statement.executeUpdate("CREATE TABLE T (ID INT PRIMARY KEY, CONSTRAINT NONNEGATIVE CHECK (ID >= 0))");
+        connection.setAutoCommit(false);
+        var before = running.storedRows().statistics();
+        for (var row = 0; row < 10_000; row++) {
+            insert.setInt(1, row);
+            insert.executeUpdate();
+        }
+        var changed = running.storedRows().statistics();
+        equal("primary-key exact lookups", 10_000L, changed.exactKeyLookups() - before.exactKeyLookups());
+        equal("primary-key exact inserts", 10_000L, changed.exactKeyInsertions() - before.exactKeyInsertions());
+        equal("ordinary DML index rebuilds", 0L,
+                changed.constraintIndexRebuilds() - before.constraintIndexRebuilds());
+        equal("row-local check evaluations", 10_000L, changed.checkEvaluations() - before.checkEvaluations());
+        connection.commit();
+    } finally {
+        databases.stopDatabase(running);
+    }
 }
 
 void incrementalCommits() throws Exception {
