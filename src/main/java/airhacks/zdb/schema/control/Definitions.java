@@ -36,6 +36,8 @@ public class Definitions {
     volatile UnitOfWork writer;
     volatile ExistingRows existingRows = (_, _, _, _) -> {};
     volatile BiConsumer<UnitOfWork, String> removedRows = (_, _) -> {};
+    volatile BiConsumer<UnitOfWork, Definitions> constraintIndexesChanged = (_, _) -> {};
+    boolean constraintIndexesAttached;
 
     public Definitions() {
         var builtIn = new Schema(BUILT_IN_SCHEMA);
@@ -178,6 +180,7 @@ public class Definitions {
         var table = validated(schema, definition, true);
         changing(unit);
         schema.keep(table);
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     /// Checks a table definition as Derby does and completes it: names for unnamed keys and constraints,
@@ -316,6 +319,7 @@ public class Definitions {
         changing(unit);
         schema.keep(validated);
         requireFittingRows(unit, schema, table, validated, named);
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     /// The table is as it was when its rows violate an added key or constraint.
@@ -340,6 +344,15 @@ public class Definitions {
         this.removedRows = removedRows;
     }
 
+    /// Lets row storage reconcile database-owned exact indexes after a constraint definition changes.
+    public synchronized void constraintIndexesChangedWith(BiConsumer<UnitOfWork, Definitions> changed) {
+        if (this.constraintIndexesAttached) {
+            throw new IllegalStateException("Definitions already have constraint indexes");
+        }
+        this.constraintIndexesChanged = changed;
+        this.constraintIndexesAttached = true;
+    }
+
     static void columnExists(Schema schema, Table table, String column) {
         throw Reason.ALREADY_IN.of("Column", column, TABLE_OR_VIEW, quoted(schema, table.name()));
     }
@@ -360,6 +373,7 @@ public class Definitions {
         table.key(constraintName).ifPresent(key -> rejectReferencedKey(schema, table, key, false));
         changing(unit);
         schema.keep(table.withoutKeyOrConstraint(constraintName));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     void rejectReferencedKey(Schema schema, Table table, Key key, boolean byOthersOnly) {
@@ -425,7 +439,8 @@ public class Definitions {
         table.keys().forEach(key -> rejectReferencedKey(schema, table, key, true));
         changing(unit);
         schema.tables().remove(tableName);
-        schema.keep(table.renamed(newName));
+        schema.keep(table.renamed(schemaName, newName));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     public void renameColumn(UnitOfWork unit, String schemaName, String tableName, String columnName, String newName) {
@@ -436,8 +451,11 @@ public class Definitions {
         if (table.column(newName).isPresent()) {
             columnExists(schema, table, newName);
         }
+        table.keys().stream().filter(key -> key.columns().contains(columnName))
+                .forEach(key -> rejectReferencedKey(schema, table, key, true));
         changing(unit);
-        schema.keep(table.withRenamedColumn(columnName, newName));
+        schema.keep(table.withRenamedColumn(schemaName, columnName, newName));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     public void renameIndex(UnitOfWork unit, String schemaName, String indexName, String newName) {
@@ -449,6 +467,7 @@ public class Definitions {
         }
         changing(unit);
         schema.keep(table.withRenamedIndex(indexName, newName));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     public void removeTable(UnitOfWork unit, String schemaName, String tableName) {
@@ -460,6 +479,7 @@ public class Definitions {
         changing(unit);
         schema.tables().remove(tableName);
         this.removedRows.accept(unit, table.id());
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     void rejectRelyingView(Schema schema, String relationName, String operation) {
@@ -484,8 +504,12 @@ public class Definitions {
         if (schema.tableWithIndex(index.name()).isPresent()) {
             throw Reason.ALREADY_IN.of("Index", index.name(), SCHEMA, schemaName);
         }
+        if (index.noSharedValues()) {
+            this.existingRows.requireFitting(unit, schema, table.with(index), java.util.Set.of(index.name()));
+        }
         changing(unit);
         schema.keep(table.with(index));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     static void unknownColumn(Table table, String column) {
@@ -498,6 +522,7 @@ public class Definitions {
         var table = schema.tableWithIndex(indexName).orElseThrow(() -> Reason.NO_SUCH_INDEX.of(indexName));
         changing(unit);
         schema.keep(table.withoutIndex(indexName));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     /// Answers the qualified name of an existing table, view or synonym.

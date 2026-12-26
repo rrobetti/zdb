@@ -71,4 +71,32 @@ python3 scripts/scenarios/ingestion_comparison.py --engines zdb \
 Base-row counts correspond to 7,000, 70,000, 350,000 and 700,000 physical
 rows.
 
+## Constraint-index work counts
+
+The added complexity test performs 10,000 individual inserts with one
+primary key and a row-local CHECK. It verifies 10,000 exact key lookups,
+10,000 key insertions, 10,000 CHECK evaluations, and no index rebuilds
+during those writes. A reverse-index test deletes an unreferenced parent
+beside 500 unrelated children and verifies that none of those children are
+visited. These counts show the work grows with changed and matching rows;
+they are not timing or memory measurements.
+
+With 0, 100, and 1,000 unrelated foreign keys, individual inserts perform no
+database-wide reconciliation, unrelated relationship visits, or index
+rebuilds. Deleting 1,000, 2,000, and 10,000 parents with one cascading child
+each shows linear reverse-candidate and draft-delta visits; tests also roll the
+deletes back fully and to a savepoint. These are operation counts, not timing
+or memory measurements.
+
+No controlled PR #3 comparison or external benchmark was run for constraint
+indexes. Peak RSS, retained index memory, allocations, GC, and the 100,000
+constrained-row heap target remain unmeasured. The earlier paging measurements
+above are not evidence of constraint-index speedup.
+
+Unmet work includes randomized differential testing; the full matrix for
+type/equality edges, transactional DDL, recovery, savepoints, and concurrency;
+and counters for hash collisions/resizing and index undo. Existing tests cover
+the current INSERT/UPDATE/DELETE, cascade, rollback, recovery, and writer-role
+regressions, but do not replace that full matrix.
+
 [Back to reads and changes](incremental-storage.md)

@@ -34,6 +34,7 @@ public class StoredRows {
     long undoRecords;
     long undoPayloadRows;
     long fullTableMaterializations;
+    final ConstraintIndexes constraintIndexes = new ConstraintIndexes();
 
     /// Slot numbers are scoped by the table's non-reusable identifier.
     public record RowId(String tableId, long slot) {
@@ -48,7 +49,10 @@ public class StoredRows {
     /// Counts copied storage work cumulatively and retained undo/editor state for the active writer.
     public record Statistics(long createdPages, long copiedPages, long copiedRowReferences, long copiedDirectoryNodes,
             long retainedPageVersions, long undoRecords, long undoPayloadRows, long fullTableMaterializations,
-            int committedTables, int allocatedTableIds) {
+            int committedTables, int allocatedTableIds, long exactKeyLookups, long exactKeyInsertions,
+            long exactKeyRemovals, long constraintIndexRebuilds, long checkEvaluations, long reverseRowsVisited,
+            long indexReconciliations, long reconciliationTables, long reconciliationConstraints,
+            long relationshipVisits, long deltaEntriesExamined) {
     }
 
     public StoredRows() {
@@ -79,11 +83,63 @@ public class StoredRows {
             retained += editor.pages.size();
         }
         return new Statistics(created, copied, references, directory, retained, this.undoRecords, this.undoPayloadRows,
-                this.fullTableMaterializations, this.confirmed.size(), this.nextSlots.size());
+                this.fullTableMaterializations, this.confirmed.size(), this.nextSlots.size(),
+                this.constraintIndexes.lookups, this.constraintIndexes.insertions, this.constraintIndexes.removals,
+                this.constraintIndexes.rebuilds, this.constraintIndexes.checkEvaluations,
+                this.constraintIndexes.reverseRowsVisited, this.constraintIndexes.reconciliations,
+                this.constraintIndexes.reconciliationTables, this.constraintIndexes.reconciliationConstraints,
+                this.constraintIndexes.relationshipVisits, this.constraintIndexes.deltaEntries);
     }
 
-    void follow(Definitions definitions) {
+    public synchronized void follow(Definitions definitions) {
+        if (this.definitions == definitions) {
+            return;
+        }
+        if (this.definitions != null) {
+            throw new IllegalStateException("Row storage already belongs to another database");
+        }
+        this.constraintIndexes.reconcile(definitions, this, null);
+        definitions.constraintIndexesChangedWith(this::reconcileConstraintIndexes);
+        definitions.discardRemovedRowsWith(this::discard);
         this.definitions = definitions;
+    }
+
+    void reconcileConstraintIndexes(UnitOfWork unit, Definitions definitions) {
+        this.constraintIndexes.reconcile(definitions, this, unit);
+    }
+
+    void requireValidConstraintDelta(Table table, List<ConstraintIndexes.Change> changes) {
+        this.constraintIndexes.requireValidDelta(table, changes);
+    }
+
+    void applyConstraintDelta(UnitOfWork unit, Table table, List<ConstraintIndexes.Change> changes) {
+        this.constraintIndexes.apply(unit, table, changes);
+    }
+
+    RowId exactOwner(String indexId, List<Object> key) {
+        var index = this.constraintIndexes.indexes.get(indexId);
+        if (index == null) {
+            throw new IllegalStateException("Missing constraint index: " + indexId);
+        }
+        return index.entries.get(key);
+    }
+
+    void exactKeyLookup() {
+        this.constraintIndexes.lookups++;
+    }
+
+    Set<RowId> referencingRows(String foreignKeyId, List<Object> key) {
+        var index = this.constraintIndexes.foreignIndexes.get(foreignKeyId);
+        if (index == null) {
+            throw new IllegalStateException("Missing foreign-key index: " + foreignKeyId);
+        }
+        var rows = index.entries.getOrDefault(key, Set.of());
+        this.constraintIndexes.reverseRowsVisited += rows.size();
+        return rows;
+    }
+
+    void checkEvaluated() {
+        this.constraintIndexes.checkEvaluations++;
     }
 
     public RowStorage.View view(Table table, UnitOfWork viewer) {

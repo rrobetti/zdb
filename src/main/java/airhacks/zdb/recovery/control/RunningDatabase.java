@@ -10,6 +10,10 @@ import airhacks.zdb.transactions.control.RunningWork;
 public record RunningDatabase(Database database, Definitions definitions, StoredRows storedRows, RunningWork work,
         Runnable release) {
 
+    public RunningDatabase {
+        storedRows.follow(definitions);
+    }
+
     public static RunningDatabase withoutStorage(Database database) {
         return RunningDatabases.started(
                 new RunningDatabase(database, new Definitions(), new StoredRows(), RunningWork.configured(), () -> {}));

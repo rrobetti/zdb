@@ -74,6 +74,38 @@ void main() throws Exception {
         writer.rollback();
     }
     failedWriterRole();
+    constraintMetadata();
+}
+
+void constraintMetadata() throws Exception {
+    try (var connection = DriverManager.getConnection("jdbc:zdb:memory:constraint-metadata;create=true")) {
+        run(connection, "CREATE TABLE P (ID INT PRIMARY KEY)");
+        run(connection, "CREATE TABLE C (ID INT PRIMARY KEY, P INT)");
+        run(connection, "INSERT INTO P VALUES (1), (2)");
+        run(connection, "INSERT INTO C VALUES (10, 1)");
+        connection.setAutoCommit(false);
+        var initial = connection.setSavepoint("INITIAL");
+        rejects(connection, "ALTER TABLE C ADD CONSTRAINT FAILED CHECK (P > 2)", "X0Y59");
+        run(connection, "INSERT INTO C VALUES (20, 2)");
+        run(connection, "ALTER TABLE C ADD CONSTRAINT FK FOREIGN KEY (P) REFERENCES P (ID) ON DELETE CASCADE");
+        rejects(connection, "INSERT INTO C VALUES (30, 99)", "23503");
+        var withForeignKey = connection.setSavepoint("WITH_FK");
+        run(connection, "ALTER TABLE C DROP CONSTRAINT FK");
+        run(connection, "INSERT INTO C VALUES (30, 99)");
+        connection.rollback(withForeignKey);
+        rejects(connection, "INSERT INTO C VALUES (30, 99)", "23503");
+        run(connection, "DELETE FROM P WHERE ID = 1");
+        equal("cascade after restoring FK", "[[20, 2]]", rows(connection, "SELECT ID, P FROM C"));
+        connection.rollback(initial);
+        run(connection, "INSERT INTO C VALUES (30, 99)");
+        run(connection, "ALTER TABLE C ADD CONSTRAINT POS CHECK (P > 0)");
+        rejects(connection, "INSERT INTO C VALUES (40, -1)", "23513");
+        connection.rollback();
+        run(connection, "INSERT INTO C VALUES (40, -1)");
+        connection.commit();
+        equal("rolled back check and foreign key", "[[10, 1], [40, -1]]",
+                rows(connection, "SELECT ID, P FROM C ORDER BY ID"));
+    }
 }
 
 void failedWriterRole() throws Exception {
