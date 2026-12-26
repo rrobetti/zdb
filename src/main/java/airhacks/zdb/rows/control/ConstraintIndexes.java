@@ -33,7 +33,7 @@ final class ConstraintIndexes {
     }
 
     static final class ExactIndex {
-        final Spec spec;
+        Spec spec;
         final Map<List<Object>, StoredRows.RowId> entries = new HashMap<>();
 
         ExactIndex(Spec spec) {
@@ -71,7 +71,14 @@ final class ConstraintIndexes {
                 .forEach(constraint -> desiredChecks.put(constraint.id(), constraint.check()));
         for (var id : List.copyOf(this.indexes.keySet())) {
             var existing = this.indexes.get(id);
-            if (existing.spec.equals(desired.get(id))) {
+            var next = desired.get(id);
+            if (next != null && existing.spec.tableId().equals(next.tableId())
+                    && existing.spec.positions().equals(next.positions())) {
+                var previous = existing.spec;
+                existing.spec = next;
+                if (unit != null && !previous.equals(next)) {
+                    unit.onUndo(() -> existing.spec = previous);
+                }
                 desired.remove(id);
                 continue;
             }

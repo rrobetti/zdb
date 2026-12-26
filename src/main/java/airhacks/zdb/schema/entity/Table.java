@@ -114,15 +114,24 @@ public record Table(String id, String name, List<Column> columns, List<Key> keys
                 this.indexes.stream().map(index -> index.name().equals(oldName) ? index.renamed(newName) : index).toList());
     }
 
-    public Table renamed(String newName) {
-        return new Table(this.id, newName, this.columns, this.keys, this.constraints, this.indexes);
+    public Table renamed(String schema, String newName) {
+        var renamedConstraints = this.constraints.stream()
+                .map(constraint -> constraint.pointsTo(schema, this.name)
+                        ? constraint.pointingTo(schema, newName, constraint.referencedColumns()) : constraint)
+                .toList();
+        return new Table(this.id, newName, this.columns, this.keys, renamedConstraints, this.indexes);
     }
 
-    public Table withRenamedColumn(String oldName, String newName) {
+    public Table withRenamedColumn(String schema, String oldName, String newName) {
         return new Table(this.id, this.name,
                 this.columns.stream().map(column -> column.name().equals(oldName) ? column.renamed(newName) : column).toList(),
                 this.keys.stream().map(key -> key.withRenamedColumn(oldName, newName)).toList(),
-                this.constraints.stream().map(constraint -> constraint.withRenamedColumn(oldName, newName)).toList(),
+                this.constraints.stream().map(constraint -> {
+                    var renamed = constraint.withRenamedColumn(oldName, newName);
+                    return constraint.pointsTo(schema, this.name)
+                            ? renamed.pointingTo(schema, this.name, replaced(constraint.referencedColumns(), oldName, newName))
+                            : renamed;
+                }).toList(),
                 this.indexes.stream().map(index -> index.withRenamedColumn(oldName, newName)).toList());
     }
 }

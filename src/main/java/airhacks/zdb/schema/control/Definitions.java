@@ -434,7 +434,8 @@ public class Definitions {
         table.keys().forEach(key -> rejectReferencedKey(schema, table, key, true));
         changing(unit);
         schema.tables().remove(tableName);
-        schema.keep(table.renamed(newName));
+        schema.keep(table.renamed(schemaName, newName));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     public void renameColumn(UnitOfWork unit, String schemaName, String tableName, String columnName, String newName) {
@@ -445,8 +446,11 @@ public class Definitions {
         if (table.column(newName).isPresent()) {
             columnExists(schema, table, newName);
         }
+        table.keys().stream().filter(key -> key.columns().contains(columnName))
+                .forEach(key -> rejectReferencedKey(schema, table, key, true));
         changing(unit);
-        schema.keep(table.withRenamedColumn(columnName, newName));
+        schema.keep(table.withRenamedColumn(schemaName, columnName, newName));
+        this.constraintIndexesChanged.accept(unit, this);
     }
 
     public void renameIndex(UnitOfWork unit, String schemaName, String indexName, String newName) {

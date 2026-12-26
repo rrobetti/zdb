@@ -93,6 +93,92 @@ void main() throws Exception {
     } finally {
         databases.stopDatabase(running);
     }
+    selfReferences();
+    persistentSelfReference();
+}
+
+void selfReferences() throws Exception {
+    var databases = new Databases();
+    var running = databases.startDatabase("storage-self-rename").running();
+    try (var connection = DriverManager.getConnection("jdbc:zdb:memory:storage-self-rename");
+            var statement = connection.createStatement()) {
+        statement.executeUpdate("CREATE TABLE R (ID INT PRIMARY KEY, P INT, "
+                + "CONSTRAINT F FOREIGN KEY (P) REFERENCES R (ID) ON DELETE CASCADE)");
+        statement.executeUpdate("CREATE TABLE U (ID INT PRIMARY KEY)");
+        statement.executeUpdate("INSERT INTO R VALUES (1, NULL), (2, 1)");
+        var original = running.definitions().seenBy(null).schema("APP").tables().get("R");
+        var rebuilds = running.storedRows().statistics().constraintIndexRebuilds();
+        connection.setAutoCommit(false);
+        var beforeRename = connection.setSavepoint("BEFORE_RENAME");
+        statement.executeUpdate("RENAME TABLE R TO S");
+        statement.executeUpdate("INSERT INTO U VALUES (1)");
+        statement.executeUpdate("INSERT INTO S VALUES (3, 2)");
+        rejected(statement, "INSERT INTO S VALUES (4, 99)");
+        connection.rollback(beforeRename);
+        statement.executeUpdate("INSERT INTO R VALUES (3, 2)");
+        connection.rollback();
+        statement.executeUpdate("RENAME TABLE R TO S");
+        connection.rollback();
+        statement.executeUpdate("INSERT INTO R VALUES (3, 2)");
+        connection.rollback();
+        statement.executeUpdate("RENAME TABLE R TO S");
+        statement.executeUpdate("RENAME COLUMN S.ID TO NEW_ID");
+        statement.executeUpdate("INSERT INTO S VALUES (3, 2)");
+        rejected(statement, "INSERT INTO S VALUES (4, 99)");
+        var renamed = running.definitions().seenBy(running.work().writer().orElseThrow())
+                .schema("APP").tables().get("S");
+        equal(original.id(), renamed.id());
+        equal(original.keys().getFirst().id(), renamed.keys().getFirst().id());
+        equal(original.constraints().getFirst().id(), renamed.constraints().getFirst().id());
+        equal("S", renamed.constraints().getFirst().referencedTable());
+        equal(List.of("NEW_ID"), renamed.constraints().getFirst().referencedColumns());
+        equal(rebuilds, running.storedRows().statistics().constraintIndexRebuilds());
+        statement.executeUpdate("DELETE FROM S WHERE NEW_ID = 1");
+        try (var rows = statement.executeQuery("SELECT COUNT(*) FROM S")) {
+            rows.next();
+            equal(0L, rows.getLong(1));
+        }
+        connection.commit();
+    } finally {
+        databases.stopDatabase(running);
+    }
+}
+
+void persistentSelfReference() throws Exception {
+    var place = Files.createTempDirectory("zdb-self-rename-");
+    var url = "jdbc:zdb:" + place;
+    var databases = new Databases();
+    var running = databases.startDatabase(place).running();
+    try (var connection = DriverManager.getConnection(url); var statement = connection.createStatement()) {
+        statement.executeUpdate("CREATE TABLE R (ID INT PRIMARY KEY, P INT, "
+                + "CONSTRAINT F FOREIGN KEY (P) REFERENCES R (ID) ON DELETE CASCADE)");
+        statement.executeUpdate("INSERT INTO R VALUES (1, NULL), (2, 1)");
+        statement.executeUpdate("RENAME TABLE R TO S");
+    }
+    databases.stopDatabase(running);
+    running = databases.startDatabase(place).running();
+    try (var connection = DriverManager.getConnection(url); var statement = connection.createStatement()) {
+        statement.executeUpdate("INSERT INTO S VALUES (3, 2)");
+        rejected(statement, "INSERT INTO S VALUES (4, 99)");
+        statement.executeUpdate("DELETE FROM S WHERE ID = 1");
+        try (var rows = statement.executeQuery("SELECT COUNT(*) FROM S")) {
+            rows.next();
+            equal(0L, rows.getLong(1));
+        }
+    } finally {
+        databases.stopDatabase(running);
+    }
+}
+
+void rejected(Statement statement, String sql) throws SQLException {
+    try {
+        statement.executeUpdate(sql);
+        throw new AssertionError("Expected rejection: " + sql);
+    } catch (SQLException expected) {
+        if (!"23503".equals(expected.getSQLState())) {
+            throw expected;
+        }
+    }
 }
 
 void equal(Object expected, Object actual) {

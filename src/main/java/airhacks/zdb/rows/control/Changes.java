@@ -514,14 +514,18 @@ public class Changes {
         var spec = foreignIndex.spec;
         var removedKeys = keys(removed, spec.parentPositions());
         switch (foreignKey.removalRule()) {
-            case CASCADE -> removedKeys.forEach(key -> {
-                var slots = childSlots(draft, spec, key);
-                slots.removeIf(slot -> {
-                    var row = draft.row(child, slot);
-                    return row == null || row.key(spec.childPositions()).filter(key::equals).isEmpty();
-                });
+            case CASCADE -> {
+                var slots = new HashSet<Long>();
+                for (var key : removedKeys) {
+                    for (var slot : childSlots(draft, spec, key)) {
+                        var row = draft.row(child, slot);
+                        if (row != null && row.key(spec.childPositions()).filter(key::equals).isPresent()) {
+                            slots.add(slot);
+                        }
+                    }
+                }
                 removeSlots(draft, child, slots);
-            });
+            }
             case SET_NULL -> {
                 for (var key : removedKeys) {
                     var positions = spec.childPositions();

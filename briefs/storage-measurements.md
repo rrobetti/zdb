@@ -93,4 +93,9 @@ and counters for hash collisions/resizing and index undo. Existing tests cover
 the current INSERT/UPDATE/DELETE, cascade, rollback, recovery, and writer-role
 regressions, but do not replace that full matrix.
 
+Ordinary DML still reconciles constraint metadata across the database and
+searches unrelated foreign-key relationships. The existing counters do not
+measure that work or all child-delta processing, so they do not establish the
+requested scaling guarantees for many unrelated constraints or large cascades.
+
 [Back to reads and changes](incremental-storage.md)
