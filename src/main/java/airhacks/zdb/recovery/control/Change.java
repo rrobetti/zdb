@@ -70,7 +70,11 @@ public record Change(Optional<Defined> defined, Map<String, List<Row>> rows, Map
 
     void restoreInto(Definitions definitions, StoredRows storedRows) {
         this.defined.ifPresent(defined -> definitions.restore(defined.schemas(), defined.generatedNames()));
-        storedRows.restore(this.rows, this.numbers);
+        var existing = this.defined.map(Defined::tableIds).orElseGet(() -> definitions.schemas().stream()
+                .flatMap(schema -> schema.tables().values().stream()).map(table -> table.id()).collect(Collectors.toSet()));
+        var surviving = this.rows.entrySet().stream().filter(entry -> existing.contains(entry.getKey()))
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+        storedRows.restore(surviving, this.numbers);
     }
 
     byte[] encoded() throws IOException {

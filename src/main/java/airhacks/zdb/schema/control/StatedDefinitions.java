@@ -215,6 +215,7 @@ public class StatedDefinitions {
             reader.identifierList();
         }
         reader.expect("AS");
+        unit.reserveWriterRole();
         var reliesOn = StatementReader.of(reader.remainder()).relations().stream().map(this::existingRelation).toList();
         this.definitions.defineView(unit, schemaOf(name), View.of(name.name(), statement.strip(), reliesOn));
     }

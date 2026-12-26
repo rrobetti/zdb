@@ -33,11 +33,11 @@ An invalid input is rejected with the error Derby's tests record for it.
 - 2a. Another unit of work is changing data -> the unit of work waits; only one unit of work changes data at a time.
 - 2b. The wait exceeds 60 seconds -> the system rejects the statement with Derby's lock-timeout error; the unit of work stays open and the application may retry.
 - 2c. A statement fails -> the system undoes that statement only; the earlier changes of the unit of work stay.
-- 2d. Another unit of work reads while this one changes data -> it is never blocked and sees only confirmed changes; a second look may show newer confirmed changes.
+- 2d. Another unit of work reads while this one changes data -> it does not wait for the writer role and sees only confirmed changes; a second look may show newer confirmed changes. Capturing a view can wait for publication.
 - 2e. The unit of work reads what it changed itself -> it sees its own unfinished changes.
 - 4a. No savepoint of that name exists -> rejected as Derby does.
 - 5a. No savepoint of that name exists -> rejected as Derby does.
-- 6a. Exclusive mode -> the unit of work becomes the one that changes data until it ends; readers are still not blocked.
+- 6a. Exclusive mode -> the unit of work becomes the one that changes data until it ends; readers do not wait for this role.
 - 6b. Share mode -> accepted, no effect.
 - 6c. A question marks its rows for a later change -> as 6a.
 - 7a. Nothing was changed -> success, nothing happens.
@@ -60,12 +60,12 @@ An invalid input is rejected with the error Derby's tests record for it.
 - units of work that span zdb and another system, confirmed in two phases — dropped; not reachable through statements
 - isolation levels other than read committed — one level keeps zdb small
 - several units of work changing data at the same moment, and with it lock waits per row and deadlocks — dropped for one writer at a time
-- blocking readers — a reader never waits, also not for an exclusive table lock
+- blocking readers on the writer role — readers can still wait for snapshot capture or publication, but not for an exclusive table lock or the journal write
 - making confirmed changes durable — owned by `recovery`
 
 ## Decisions
 - record: one isolation level, read committed _(rejected: Derby's four levels — the most to build; serializable as the only level — more waiting, and Derby's tests at its default level may answer differently)_
-- record: only one unit of work changes data at a time, others wait, readers are never blocked _(rejected: locks per row with waiting, timeout and deadlock detection as in Derby; rejecting the second writer at once)_
+- record: only one unit of work changes data at a time, others wait; readers do not wait for the writer role _(rejected: locks per row with waiting, timeout and deadlock detection as in Derby; rejecting the second writer at once)_
 - record: a waiting writer is rejected after 60 seconds with Derby's lock-timeout error _(rejected: waiting until the writer finishes — one writer that never finishes blocks all others)_
 - record: a unit of work starts and ends as in Derby: every statement confirms itself unless the application switches that off _(rejected: always explicit confirmation — differs from Derby's default, and a forgotten confirmation loses changes)_
 - record: asking for another isolation level is rejected _(rejected: accepting it without effect — answers would differ from Derby's without warning; no statement for it at all)_

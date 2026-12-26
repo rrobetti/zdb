@@ -4,6 +4,7 @@ import static airhacks.zdb.transactions.Requirement.Rn.*;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import airhacks.zdb.transactions.Requirement;
 import airhacks.zdb.transactions.control.Rejection.Reason;
 import airhacks.zdb.transactions.entity.Savepoint;
@@ -27,6 +28,10 @@ public class Session {
         return Optional.ofNullable(this.unit);
     }
 
+    public <T> T capture(Supplier<T> reading) {
+        return this.runningWork.betweenPublications(reading);
+    }
+
     public void run(Consumer<UnitOfWork> statement) {
         ask(unit -> answerless(statement, unit));
     }
@@ -44,21 +49,26 @@ public class Session {
             this.unit = this.runningWork.start();
         }
         var position = this.unit.position();
+        var endPosition = this.unit.endPosition();
+        var heldWriter = this.unit.holdsWriterRole();
         try {
             var answer = statement.apply(this.unit);
             statementEnded();
             return answer;
         } catch (RuntimeException failure) {
-            failed(position);
+            failed(position, endPosition, heldWriter);
             throw failure;
         }
     }
 
-    void failed(int position) {
+    void failed(int position, int endPosition, boolean heldWriter) {
         if (this.unit == null) {
             return;
         }
         this.unit.undoTo(position);
+        if (!heldWriter && this.unit.holdsWriterRole()) {
+            this.runningWork.releaseAfterFailure(this.unit, endPosition);
+        }
         statementEnded();
     }
 

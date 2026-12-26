@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.function.BiConsumer;
 import airhacks.zdb.schema.control.Rejection.Reason;
 import airhacks.zdb.schema.entity.Column;
 import airhacks.zdb.schema.entity.Constraint;
@@ -31,8 +32,10 @@ public class Definitions {
     Map<String, Schema> schemas = new LinkedHashMap<>();
     long generatedNames;
     volatile Map<String, Schema> confirmed;
+    volatile long confirmedGeneratedNames;
     volatile UnitOfWork writer;
     volatile ExistingRows existingRows = (_, _, _, _) -> {};
+    volatile BiConsumer<UnitOfWork, String> removedRows = (_, _) -> {};
 
     public Definitions() {
         var builtIn = new Schema(BUILT_IN_SCHEMA);
@@ -42,9 +45,11 @@ public class Definitions {
         this.confirmed = snapshot();
     }
 
-    Definitions(Map<String, Schema> schemas) {
+    Definitions(Map<String, Schema> schemas, long generatedNames) {
         this.schemas = schemas;
         this.confirmed = schemas;
+        this.generatedNames = generatedNames;
+        this.confirmedGeneratedNames = generatedNames;
     }
 
     /// True while the unit of work has unfinished changes of the definitions.
@@ -61,6 +66,7 @@ public class Definitions {
         restored.forEach(schema -> this.schemas.put(schema.name(), schema));
         this.generatedNames = generatedNames;
         this.confirmed = snapshot();
+        this.confirmedGeneratedNames = generatedNames;
     }
 
     /// The unit of work first takes the writer role, so the earlier state it saves is the confirmed one.
@@ -76,15 +82,16 @@ public class Definitions {
 
     void publish() {
         this.confirmed = snapshot();
+        this.confirmedGeneratedNames = this.generatedNames;
         this.writer = null;
     }
 
     /// The definitions as a unit of work sees them: its own unfinished changes, and of other units of work only the confirmed ones.
     public Definitions seenBy(UnitOfWork viewer) {
-        if (this.writer == viewer) {
+        if (viewer != null && this.writer == viewer) {
             return this;
         }
-        return new Definitions(this.confirmed);
+        return new Definitions(this.confirmed, this.confirmedGeneratedNames);
     }
 
     Map<String, Schema> snapshot() {
@@ -138,6 +145,7 @@ public class Definitions {
     }
 
     public void defineSchema(UnitOfWork unit, String name) {
+        unit.reserveWriterRole();
         if (name.startsWith(BUILT_IN_SCHEMA)) {
             throw Reason.RESERVED_SCHEMA_NAME.of(name);
         }
@@ -149,6 +157,7 @@ public class Definitions {
     }
 
     public void removeSchema(UnitOfWork unit, String name) {
+        unit.reserveWriterRole();
         var schema = schema(name);
         if (BUILT_IN_SCHEMA.equals(name)) {
             throw Reason.SCHEMA_NOT_DROPPABLE.of(name);
@@ -161,6 +170,7 @@ public class Definitions {
     }
 
     public void defineTable(UnitOfWork unit, String schemaName, Table definition) {
+        unit.reserveWriterRole();
         var schema = schemaToDefineIn(unit, schemaName, "CREATE TABLE");
         if (schema.holds(definition.name())) {
             throw Reason.ALREADY_IN.of(TABLE_OR_VIEW, definition.name(), SCHEMA, schemaName);
@@ -288,6 +298,7 @@ public class Definitions {
 
     /// Adds the columns, keys and constraints of `addition` to an existing table.
     public void extendTable(UnitOfWork unit, String schemaName, String tableName, Table addition) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "ALTER TABLE");
         var table = existingTable(schema, tableName, "ALTER TABLE");
         addition.columns().stream().filter(column -> table.column(column.name()).isPresent()).findFirst()
@@ -324,6 +335,11 @@ public class Definitions {
         this.existingRows = existingRows;
     }
 
+    /// Lets row storage discard a table only if the schema removal is confirmed.
+    public void discardRemovedRowsWith(BiConsumer<UnitOfWork, String> removedRows) {
+        this.removedRows = removedRows;
+    }
+
     static void columnExists(Schema schema, Table table, String column) {
         throw Reason.ALREADY_IN.of("Column", column, TABLE_OR_VIEW, quoted(schema, table.name()));
     }
@@ -334,6 +350,7 @@ public class Definitions {
 
     /// Removes a key or constraint by name; `null` names the primary key.
     public void removeKeyOrConstraint(UnitOfWork unit, String schemaName, String tableName, String name) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "ALTER TABLE");
         var table = existingTable(schema, tableName, "ALTER TABLE");
         var constraintName = name == null ? table.primaryKey().map(Key::name).orElse("PRIMARY KEY") : name;
@@ -365,6 +382,7 @@ public class Definitions {
     }
 
     public void requireValue(UnitOfWork unit, String schemaName, String tableName, String columnName, boolean required) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "ALTER TABLE");
         var table = existingTable(schema, tableName, "ALTER TABLE");
         var column = existingColumn(schema, table, columnName);
@@ -376,6 +394,7 @@ public class Definitions {
     }
 
     public void changeDefault(UnitOfWork unit, String schemaName, String tableName, String columnName, String value) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "ALTER TABLE");
         var table = existingTable(schema, tableName, "ALTER TABLE");
         var column = existingColumn(schema, table, columnName);
@@ -384,6 +403,7 @@ public class Definitions {
     }
 
     public void changeType(UnitOfWork unit, String schemaName, String tableName, String columnName, String type) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "ALTER TABLE");
         var table = existingTable(schema, tableName, "ALTER TABLE");
         var column = existingColumn(schema, table, columnName);
@@ -395,6 +415,7 @@ public class Definitions {
     }
 
     public void renameTable(UnitOfWork unit, String schemaName, String tableName, String newName) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "RENAME TABLE");
         var table = existingTable(schema, tableName, "RENAME TABLE");
         if (schema.holds(newName)) {
@@ -408,6 +429,7 @@ public class Definitions {
     }
 
     public void renameColumn(UnitOfWork unit, String schemaName, String tableName, String columnName, String newName) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "RENAME COLUMN");
         var table = existingTable(schema, tableName, "RENAME COLUMN");
         existingColumn(schema, table, columnName);
@@ -419,6 +441,7 @@ public class Definitions {
     }
 
     public void renameIndex(UnitOfWork unit, String schemaName, String indexName, String newName) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "RENAME INDEX");
         var table = schema.tableWithIndex(indexName).orElseThrow(() -> Reason.NO_SUCH_INDEX.of(indexName));
         if (schema.tableWithIndex(newName).isPresent()) {
@@ -429,12 +452,14 @@ public class Definitions {
     }
 
     public void removeTable(UnitOfWork unit, String schemaName, String tableName) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "DROP TABLE");
         var table = existingTable(schema, tableName, "DROP TABLE");
         rejectRelyingView(schema, tableName, "DROP TABLE");
         table.keys().forEach(key -> rejectReferencedKey(schema, table, key, true));
         changing(unit);
         schema.tables().remove(tableName);
+        this.removedRows.accept(unit, table.id());
     }
 
     void rejectRelyingView(Schema schema, String relationName, String operation) {
@@ -451,6 +476,7 @@ public class Definitions {
     }
 
     public void defineIndex(UnitOfWork unit, String schemaName, String tableName, Index index) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "CREATE INDEX");
         var table = existingTable(schema, tableName, "CREATE INDEX");
         table.firstUnknownColumn(index.columns()).ifPresent(column -> unknownColumn(table, column));
@@ -467,6 +493,7 @@ public class Definitions {
     }
 
     public void removeIndex(UnitOfWork unit, String schemaName, String indexName) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "DROP INDEX");
         var table = schema.tableWithIndex(indexName).orElseThrow(() -> Reason.NO_SUCH_INDEX.of(indexName));
         changing(unit);
@@ -483,6 +510,7 @@ public class Definitions {
     }
 
     public void defineView(UnitOfWork unit, String schemaName, View view) {
+        unit.reserveWriterRole();
         var schema = schemaToDefineIn(unit, schemaName, "CREATE VIEW");
         if (schema.holds(view.name())) {
             throw Reason.ALREADY_IN.of(TABLE_OR_VIEW, view.name(), SCHEMA, schemaName);
@@ -492,6 +520,7 @@ public class Definitions {
     }
 
     public void removeView(UnitOfWork unit, String schemaName, String viewName) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "DROP VIEW");
         if (!schema.views().containsKey(viewName)) {
             throw Reason.NO_SUCH_VIEW.of(viewName);
@@ -502,6 +531,7 @@ public class Definitions {
     }
 
     public void defineSequence(UnitOfWork unit, String schemaName, Sequence sequence) {
+        unit.reserveWriterRole();
         var schema = schemaToDefineIn(unit, schemaName, "CREATE SEQUENCE");
         if (schema.sequences().containsKey(sequence.name())) {
             throw Reason.ALREADY_EXISTS.of("Sequence", sequence.name());
@@ -511,6 +541,7 @@ public class Definitions {
     }
 
     public void removeSequence(UnitOfWork unit, String schemaName, String sequenceName) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "DROP SEQUENCE");
         if (!schema.sequences().containsKey(sequenceName)) {
             throw Reason.NOTHING_TO_ACT_ON.of("DROP SEQUENCE", sequenceName);
@@ -520,6 +551,7 @@ public class Definitions {
     }
 
     public void defineSynonym(UnitOfWork unit, String schemaName, Synonym synonym) {
+        unit.reserveWriterRole();
         var schema = schemaToDefineIn(unit, schemaName, "CREATE SYNONYM");
         if (schema.holdsTableOrView(synonym.name())) {
             throw Reason.ALREADY_EXISTS.of(TABLE_OR_VIEW, synonym.name());
@@ -532,6 +564,7 @@ public class Definitions {
     }
 
     public void removeSynonym(UnitOfWork unit, String schemaName, String synonymName) {
+        unit.reserveWriterRole();
         var schema = changeableSchema(schemaName, "DROP SYNONYM");
         if (!schema.synonyms().containsKey(synonymName)) {
             throw Reason.NOTHING_TO_ACT_ON.of("DROP SYNONYM", synonymName);

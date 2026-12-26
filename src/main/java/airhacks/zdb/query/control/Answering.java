@@ -1,9 +1,13 @@
 package airhacks.zdb.query.control;
 
+import java.util.AbstractList;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,7 +50,7 @@ public class Answering {
     }
 
     /// The table and the stored rows that a question marked for a later change.
-    public record Marked(String schema, Table table, List<Row> rows) {
+    public record Marked(String schema, Table table, List<StoredRows.RowId> slots) {
     }
 
     Definitions definitions;
@@ -390,20 +394,36 @@ public class Answering {
         var output = header(arranged.question(), outer);
         var outs = arranged.question() instanceof Select select ? selected(plan(select, outer), outer)
                 : rows(arranged.question(), outer).stream().map(row -> new Out(row, null)).toList();
-        if (arranged.marking()) {
-            mark(markable(arranged), outs);
-        }
         var ordered = arranged.orders().isEmpty() ? outs : ordered(outs, arranged.orders(), output);
         var skip = arranged.skip() == null ? 0 : rowCount(arranged.skip(), 0, Reason.INVALID_OFFSET);
         var limit = arranged.limit() == null ? Long.MAX_VALUE : rowCount(arranged.limit(), 1, Reason.INVALID_LIMIT);
-        return ordered.stream().skip(skip).limit(limit).map(Out::row).toList();
+        var selected = ordered.stream().skip(skip).limit(limit).toList();
+        if (arranged.marking()) {
+            mark(markable(arranged), selected);
+        }
+        return selected.stream().map(Out::row).toList();
     }
 
     void mark(TableSource source, List<Out> outs) {
         this.unit.reserveWriterRole();
         var schema = schemaName(source);
         var table = this.definitions.schema(schema).tables().get(source.name());
-        this.marked = new Marked(schema, table, outs.stream().map(out -> new Row(out.scope().row())).toList());
+        var slots = new IdentityHashMap<List<Object>, ArrayDeque<StoredRows.RowId>>();
+        outs.forEach(out -> slots.computeIfAbsent(out.scope().row(), _ -> new ArrayDeque<>()));
+        for (var entry : this.storedRows.view(table, this.unit).entries()) {
+            var matches = slots.get(entry.row().values());
+            if (matches != null) {
+                matches.add(new StoredRows.RowId(table.id(), entry.slot()));
+            }
+        }
+        var marked = outs.stream().map(out -> {
+            var matches = slots.get(out.scope().row());
+            if (matches == null || matches.isEmpty()) {
+                throw new IllegalStateException("marked row is no longer in its source table");
+            }
+            return matches.removeFirst();
+        }).toList();
+        this.marked = new Marked(schema, table, marked);
     }
 
     long rowCount(Expression count, long least, Reason otherwise) {
@@ -561,7 +581,20 @@ public class Answering {
         if (Definitions.BUILT_IN_SCHEMA.equals(schemaName(actual))) {
             return BuiltInTables.rows(this.definitions, table.name());
         }
-        var rows = this.storedRows.of(table, this.unit).stream().map(Row::values).toList();
+        var stored = this.storedRows.of(table, this.unit);
+        List<List<Object>> rows = new AbstractList<>() {
+            public int size() {
+                return stored.size();
+            }
+
+            public List<Object> get(int index) {
+                return stored.get(index).values();
+            }
+
+            public Iterator<List<Object>> iterator() {
+                return stored.stream().map(Row::values).iterator();
+            }
+        };
         return hintedColumns(named, table).map(columns -> throughIndex(rows, table, columns)).orElse(rows);
     }
 

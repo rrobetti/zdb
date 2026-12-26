@@ -1,0 +1,148 @@
+# How ZDB reads and changes rows
+
+ZDB keeps rows in memory in pages. A writer changes its own view; other
+connections read committed data. For a persistent database, the journal
+keeps committed changes on disk.
+
+## Locks at a glance
+
+**There is one exclusive writer role per database**, not one per table, page,
+or row. Even writes to different tables must take turns. The first change
+reserves this role until the transaction commits or rolls back. Another writer
+waits, then gets a lock-timeout error if the configured limit expires
+(60 seconds by default, configurable with `zdb.wait.limit`).
+
+This design keeps transactions simple: there are no competing row-level
+writers or row-lock deadlocks. The trade-off is that writes cannot run in
+parallel, even on unrelated tables. Readers can use committed data while the
+writer works.
+
+An explicit `LOCK TABLE ... IN EXCLUSIVE MODE` also reserves the
+database-wide writer role; it does not create independent table-level write
+concurrency. `LOCK TABLE ... IN SHARE MODE` is accepted but has no effect.
+The lock diagnostic table can still report an explicit table lock.
+
+## Update: exclusive write flow
+
+This shows an update with automatic commit disabled. Inserts and deletes
+follow the same pattern.
+
+```mermaid
+flowchart TD
+    A["UPDATE requested"] --> B["Reserve database-wide writer role"]
+    B --> C["Draft changes and check constraints"]
+    C --> D["Change private pages and record undo"]
+    D --> E["Return row count; transaction stays open"]
+    E --> F["COMMIT requested"]
+    F --> G["Write and force journal to disk"]
+    G --> H["Lock publication and publish schema + rows"]
+    H --> I["Release writer role"]
+```
+
+- A failed statement leaves earlier successful statements in the transaction
+  intact. Rollback uses undo records to reverse changes; rollback to a
+  savepoint reverses only later changes.
+- With automatic commit on, commit happens before the statement returns.
+- The journal step applies to persistent databases. The existing journal format
+  records the logical contents of changed tables, not individual page edits.
+  Recovery reads the journal and rebuilds the pages. A journal failure does
+  not publish the new view; a manual transaction remains open.
+- Journal writing happens **before and outside** the publication lock, so
+  ordinary readers do not wait for disk I/O. Backup captures committed data,
+  not the writer's uncommitted changes.
+
+## Read: a committed view
+
+```mermaid
+flowchart TD
+    A["SELECT requested"] --> B["Acquire exclusive publication lock"]
+    B --> C["Pick matching schema and row views"]
+    C --> D["Release publication lock"]
+    D --> E["Scan rows and return results"]
+```
+
+The publication lock is **exclusive**: only one reader or publisher can hold
+it at a time. Readers take turns briefly to choose their views, then can scan
+the same committed pages at the same time without holding that lock.
+
+The schema describes the tables and columns; the row view points to their
+data. Picking both while holding the same lock prevents a commit from
+publishing between those choices. For example, a reader won't pair a table
+definition from before a commit with rows from after it. This picks existing
+views; it does not copy every row.
+
+An ordinary read does not acquire the writer role or hold table, page, or
+row locks. It can briefly wait for another reader to pick its views or for a
+commit to publish, but not for the journal write. A later statement can see
+a newer commit. A writer reads its own uncommitted changes. A read that marks
+rows for later updates reserves the writer role instead.
+
+For examples of reads and writes happening together, supported isolation, and
+how long each control is held, see [reads, writes, and locks](storage-concurrency.md).
+Publication includes transaction-end work and has no fixed time limit.
+
+## Pages and ownership
+
+A page holds up to 256 row slots. Published pages are not changed. When the
+writer first changes an existing page, it copies that page and edits its
+private copy; unchanged pages are shared.
+
+For example, a table with 512 rows can fit in two full pages. Suppose one
+transaction updates three rows on page 2, one statement at a time:
+
+- **Before:** each update made a new list for all 512 rows. The transaction
+  kept earlier lists so it could undo the updates.
+- **Now:** the first update copies only page 2 (256 slots). The next two
+  updates reuse that copy. Page 1 is shared, not copied. For each update,
+  an undo record remembers the changed slot and its previous row.
+
+The page copy contains references to rows; it does not duplicate every row's
+contents. Keeping one page copy and three undo records can use much less
+memory than keeping several whole-table lists. A long transaction still
+accumulates undo records, and changing many pages still requires copies.
+
+```mermaid
+flowchart LR
+    R["Reader: committed view"] --> P1["Page 1: unchanged"]
+    W["Writer: private view"] --> P1
+    R --> P2["Page 2: original"]
+    W --> P3["Page 2: edited copy"]
+    P2 -.->|copy on first change| P3
+```
+
+Other readers continue to see the original page 2 until commit. On commit,
+the edited page becomes part of the new committed view. On rollback, undo
+restores the writer's changes; unused copies can be discarded. Old pages
+remain available while a reader or backup still needs them. Each row has a
+table-scoped internal ID, so identical row values remain distinct.
+
+### How a page is found
+
+Each table has a page directory: an in-memory lookup structure that links
+page numbers to pages, like a table of contents. It is not a folder or file
+on disk. ZDB follows the links in the directory to find a page.
+
+An internal row ID contains the table ID and a slot number. Divide the slot
+number by 256 to get the page number; the remainder is its position on that
+page. For example, slot 260 is on page 1 at position 4 (counting from zero).
+The directory leads to page 1. A writer checks its edited pages first and
+uses the committed directory if it has no edited copy.
+
+An SQL value such as `id = 260` is **not** the internal slot number. Today,
+ordinary `SELECT` and `UPDATE` find matching rows by visiting the table's
+pages and checking the condition on each row, not by using an index to jump
+to a page. An update then uses each matching row's slot to find and change
+the right page.
+
+## More
+
+- [Previous design and its problems](storage-before-paging.md)
+- [Decision: paged storage](paged-storage-decision.md)
+- [Measurements and limits](storage-measurements.md)
+
+## Code
+
+- [Writer role and publication](../src/main/java/airhacks/zdb/transactions/control/RunningWork.java)
+- [Changes and validation](../src/main/java/airhacks/zdb/rows/control/Changes.java)
+- [Pages and undo](../src/main/java/airhacks/zdb/rows/control/StoredRows.java)
+- [Journal](../src/main/java/airhacks/zdb/recovery/control/StoredJournal.java)

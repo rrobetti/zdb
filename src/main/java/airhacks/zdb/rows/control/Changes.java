@@ -1,6 +1,7 @@
 package airhacks.zdb.rows.control;
 
 import static airhacks.zdb.rows.Requirement.Rn.*;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -9,8 +10,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 import airhacks.zdb.query.control.Answering;
 import airhacks.zdb.query.control.Expression;
 import airhacks.zdb.query.control.Question;
@@ -29,8 +30,8 @@ import airhacks.zdb.schema.entity.Schema;
 import airhacks.zdb.schema.entity.Table;
 import airhacks.zdb.transactions.entity.UnitOfWork;
 
-/// Adds, changes and removes rows. A statement first drafts the new rows of every table it touches,
-/// then checks the draft against the definitions, and keeps it only when every check passes.
+/// Adds, changes and removes rows. A statement drafts only its changed slots, checks the resulting
+/// logical table views, and keeps the changes only when every check passes.
 /// A stated value is a computed value of `query` or the marker [ValueReader#DEFAULT]; `query` also names the rows of a condition.
 public class Changes {
 
@@ -46,7 +47,9 @@ public class Changes {
     public Changes(Definitions definitions, StoredRows stored) {
         this.definitions = definitions;
         this.stored = stored;
+        stored.follow(definitions);
         definitions.checkExistingRowsWith(this::requireFitting);
+        definitions.discardRemovedRowsWith(stored::discard);
     }
 
     /// From now on an unqualified name in a statement refers to this schema.
@@ -125,7 +128,7 @@ public class Changes {
         UnitOfWork unit;
         Definitions visible;
         Map<String, Target> touched = new LinkedHashMap<>();
-        Map<String, List<Row>> changed = new LinkedHashMap<>();
+        Map<String, TableDraft> changed = new LinkedHashMap<>();
         Answering answering;
 
         /// The unit of work takes the writer role before it reads a row, so it never changes rows that another writer replaces meanwhile.
@@ -156,16 +159,87 @@ public class Changes {
 
         List<Row> rows(Target target) {
             var id = target.table().id();
-            return this.changed.containsKey(id) ? this.changed.get(id) : Changes.this.stored.of(target.table(), this.unit);
+            return this.changed.containsKey(id) ? this.changed.get(id).rows() : Changes.this.stored.of(target.table(), this.unit);
         }
 
-        void put(Target target, List<Row> rows) {
+        TableDraft table(Target target) {
+            return this.changed.computeIfAbsent(target.table().id(),
+                    _ -> new TableDraft(Changes.this.stored.view(target.table(), this.unit)));
+        }
+
+        Iterable<RowStorage.Entry> entries(Target target) {
+            return table(target).entries();
+        }
+
+        void touch(Target target) {
             this.touched.put(target.table().id(), target);
-            this.changed.put(target.table().id(), List.copyOf(rows));
+            table(target);
+        }
+
+        void set(Target target, long slot, Row row) {
+            touch(target);
+            table(target).set(slot, row, false);
+        }
+
+        void add(Target target, Row row) {
+            touch(target);
+            var slot = Changes.this.stored.allocate(this.unit, target.table());
+            table(target).set(slot, row, true);
         }
 
         void keep() {
-            Changes.this.stored.replace(this.unit, this.changed);
+            var position = this.unit.position();
+            try {
+                this.changed.forEach((id, table) -> table.changes.forEach((slot, row) -> {
+                    if (row != null || table.base.get(slot) != null) {
+                        Changes.this.stored.set(this.unit, id, slot, row);
+                    }
+                }));
+            } catch (RuntimeException failure) {
+                this.unit.undoTo(position);
+                throw failure;
+            }
+        }
+
+        class TableDraft {
+            RowStorage.View base;
+            Map<Long, Row> changes = new LinkedHashMap<>();
+            List<Long> added = new ArrayList<>();
+            int size;
+
+            TableDraft(RowStorage.View base) {
+                this.base = base;
+                this.size = base.size();
+            }
+
+            Row get(long slot) {
+                return this.changes.containsKey(slot) ? this.changes.get(slot) : this.base.get(slot);
+            }
+
+            void set(long slot, Row value, boolean insertion) {
+                var previous = get(slot);
+                if (previous == null && value != null) {
+                    this.size++;
+                } else if (previous != null && value == null) {
+                    this.size--;
+                }
+                if (insertion) {
+                    this.added.add(slot);
+                }
+                this.changes.put(slot, value);
+            }
+
+            Iterable<RowStorage.Entry> entries() {
+                return () -> Stream.concat(
+                        StreamSupport.stream(this.base.entries().spliterator(), false)
+                                .map(entry -> new RowStorage.Entry(entry.slot(), get(entry.slot()))),
+                        this.added.stream().map(slot -> new RowStorage.Entry(slot, get(slot))))
+                        .filter(entry -> entry.row() != null).iterator();
+            }
+
+            List<Row> rows() {
+                return StoredRows.rows(() -> this.size, this::entries);
+            }
         }
     }
 
@@ -228,7 +302,8 @@ public class Changes {
         var named = columnNames.isEmpty() ? table.columns().stream().map(Column::name).toList() : columnNames;
         requireColumns(target, named);
         var added = given.stream().map(values -> newRow(table, named, values)).toList();
-        draft.put(target, Stream.concat(draft.rows(target).stream(), added.stream()).toList());
+        draft.touch(target);
+        added.forEach(row -> draft.add(target, row));
         check(draft, target, ADD);
         draft.keep();
         return added.size();
@@ -278,14 +353,17 @@ public class Changes {
         var scope = target.scope(exposedName);
         requireNewValues(draft, target, scope, newValues);
         draft.validate(condition, scope);
-        var rows = draft.rows(target);
-        var named = rows.stream().map(row -> draft.holds(condition, scope, row)).toList();
-        draft.put(target, IntStream.range(0, rows.size())
-                .mapToObj(index -> named.get(index) ? changed(draft, target, scope, rows.get(index), newValues) : rows.get(index))
-                .toList());
+        draft.touch(target);
+        long count = 0;
+        for (var entry : draft.entries(target)) {
+            if (draft.holds(condition, scope, entry.row())) {
+                draft.set(target, entry.slot(), changed(draft, target, scope, entry.row(), newValues));
+                count++;
+            }
+        }
         check(draft, target, CHANGE);
         draft.keep();
-        return Outcome.of(named.stream().filter(Boolean::booleanValue).count());
+        return Outcome.of(count);
     }
 
     /// As Derby, rejects a new value that cannot go into its column also when the table has no row to change.
@@ -324,18 +402,24 @@ public class Changes {
         var target = target(draft.visible, name);
         var scope = target.scope(exposedName);
         draft.validate(condition, scope);
-        var named = draft.rows(target).stream().filter(row -> draft.holds(condition, scope, row)).toList();
-        remove(draft, target, row -> named.stream().anyMatch(candidate -> candidate == row));
+        var count = remove(draft, target, entry -> draft.holds(condition, scope, entry.row()));
         check(draft, target, REMOVE);
         draft.keep();
-        return Outcome.of(named.size());
+        return Outcome.of(count);
     }
 
     /// The stored row the cursor is on, as the unit of work sees it now.
     @Requirement(R6_3)
-    Row currentRow(Draft draft, Target target, Cursor cursor) {
-        var current = cursor.current().orElseThrow(Reason.NO_CURRENT_ROW::of);
-        return draft.rows(target).stream().filter(current::equals).findFirst().orElseThrow(Reason.NO_CURRENT_ROW::of);
+    RowStorage.Entry currentRow(Draft draft, Target target, Cursor cursor) {
+        var id = cursor.currentId().orElseThrow(Reason.NO_CURRENT_ROW::of);
+        if (!id.tableId().equals(target.table().id())) {
+            throw Reason.NO_CURRENT_ROW.of();
+        }
+        var row = draft.table(target).get(id.slot());
+        if (row == null) {
+            throw Reason.NO_CURRENT_ROW.of();
+        }
+        return new RowStorage.Entry(id.slot(), row);
     }
 
     @Requirement({ R6_1, R6_4 })
@@ -348,11 +432,10 @@ public class Changes {
         var scope = target.scope(target.table().name());
         requireNewValues(draft, target, scope, newValues);
         var current = currentRow(draft, target, cursor);
-        var changed = changed(draft, target, scope, current, newValues);
-        draft.put(target, draft.rows(target).stream().map(row -> row == current ? changed : row).toList());
+        var changed = changed(draft, target, scope, current.row(), newValues);
+        draft.set(target, current.slot(), changed);
         check(draft, target, CHANGE);
         draft.keep();
-        cursor.currentChangedTo(changed);
         return Outcome.withoutNote(1);
     }
 
@@ -364,21 +447,30 @@ public class Changes {
             throw Reason.NOT_TABLE_OF_CURSOR_TO_REMOVE.of(name.asTyped(), cursor.name());
         }
         var current = currentRow(draft, target, cursor);
-        remove(draft, target, row -> row == current);
+        remove(draft, target, entry -> entry.slot() == current.slot());
         check(draft, target, REMOVE);
         draft.keep();
         cursor.currentRemoved();
         return Outcome.withoutNote(1);
     }
 
-    void remove(Draft draft, Target target, Predicate<Row> matches) {
-        var rows = draft.rows(target);
-        var removed = rows.stream().filter(matches).toList();
-        if (removed.isEmpty()) {
-            return;
+    long remove(Draft draft, Target target, Predicate<RowStorage.Entry> matches) {
+        var references = references(draft.visible, target);
+        var removed = new ArrayList<Row>();
+        long count = 0;
+        for (var entry : draft.entries(target)) {
+            if (matches.test(entry)) {
+                if (!references.isEmpty()) {
+                    removed.add(entry.row());
+                }
+                draft.set(target, entry.slot(), null);
+                count++;
+            }
         }
-        draft.put(target, rows.stream().filter(Predicate.not(matches)).toList());
-        references(draft.visible, target).forEach(reference -> followRemoval(draft, reference, target, removed));
+        if (count != 0) {
+            references.forEach(reference -> followRemoval(draft, reference, target, removed));
+        }
+        return count;
     }
 
     void followRemoval(Draft draft, Reference reference, Target parent, List<Row> removed) {
@@ -388,8 +480,15 @@ public class Changes {
         var positions = child.positions(foreignKey.columns());
         Predicate<Row> orphaned = row -> row.key(positions).filter(removedKeys::contains).isPresent();
         switch (foreignKey.removalRule()) {
-            case CASCADE -> remove(draft, child, orphaned);
-            case SET_NULL -> draft.put(child, draft.rows(child).stream().map(row -> orphaned.test(row) ? detached(child.table(), row, positions) : row).toList());
+            case CASCADE -> remove(draft, child, entry -> orphaned.test(entry.row()));
+            case SET_NULL -> {
+                draft.touch(child);
+                for (var entry : draft.entries(child)) {
+                    if (orphaned.test(entry.row())) {
+                        draft.set(child, entry.slot(), detached(child.table(), entry.row(), positions));
+                    }
+                }
+            }
             case null, default -> {
             }
         }
@@ -414,7 +513,9 @@ public class Changes {
         if (references(draft.visible, target).stream().anyMatch(reference -> !reference.child().is(target))) {
             throw Reason.TABLE_TO_EMPTY_IS_REFERENCED.of(name.asTyped());
         }
-        draft.put(target, List.of());
+        for (var entry : draft.entries(target)) {
+            draft.set(target, entry.slot(), null);
+        }
         draft.keep();
         return Outcome.withoutNote(0);
     }

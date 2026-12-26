@@ -44,6 +44,11 @@ public class UnitOfWork {
         return this.writer;
     }
 
+    /// The coordinator releases the role after the failed statement has been undone.
+    public void releaseWriterRole() {
+        this.writer = false;
+    }
+
     public void onUndo(Runnable action) {
         reserveWriterRole();
         this.undoActions.push(action);
@@ -52,6 +57,17 @@ public class UnitOfWork {
     /// Runs when the unit of work ends, confirmed or undone. The action registered last runs first.
     public void onEnd(Runnable action) {
         this.endActions.add(action);
+    }
+
+    public int endPosition() {
+        return this.endActions.size();
+    }
+
+    /// Cleans up the end actions registered by a failed statement before another writer starts.
+    public void endActionsFrom(int position) {
+        var actions = List.copyOf(this.endActions.subList(position, this.endActions.size())).reversed();
+        this.endActions.subList(position, this.endActions.size()).clear();
+        actions.forEach(Runnable::run);
     }
 
     public int position() {

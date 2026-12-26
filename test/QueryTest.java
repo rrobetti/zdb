@@ -394,8 +394,20 @@ static List<Case> cases() {
             close("NOPE", NO_SUCH_CURSOR))),
         new Case(R6_10, otherWriter(
             a(OFF),
+            open("C", "SELECT ID FROM T", "0A000"),
+            open("C", "SELECT ID FROM T FOR READ ONLY", "0A000"),
+            open("C", "VALUES 'FOR UPDATE'", "0A000"),
+            open("C", "SELECT ID FROM T WHERE ID = ? FOR UPDATE", "07000"),
+            writer("A", false),
             open("C", MARKED, "40XL1"),
             step("C", NO_SUCH_CURSOR))),
+        new Case(R6_10, open(
+            open("C", "SELECT ID FROM T", "0A000"),
+            open("C", "SELECT ID FROM T WHERE ID = ? FOR UPDATE", "07000"),
+            writer("A", false),
+            b(OFF),
+            b("INSERT INTO T VALUES (4, 'd', 40)"),
+            writer("B", true))),
         new Case(R6_11, open(
             open("C", "SELECT T.ID FROM T JOIN D ON D.T_ID = T.ID FOR UPDATE", "42Y90"),
             open("C", "SELECT DISTINCT ID FROM T FOR UPDATE", "42Y90"),

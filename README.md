@@ -166,6 +166,9 @@ Known limits:
 - Unsupported JDBC requests (stored logic, scrollable result sets, foreign-key metadata) are rejected with `SQLFeatureNotSupportedException`.
 - A query returns every integer value as `BIGINT`, whatever the declared type of its column.
 
+See [how ZDB reads and changes rows](briefs/incremental-storage.md) for
+locking, pages, and the journal.
+
 ## Conventions
 
 - `version.txt` holds the version as `YYYY.MM.DD.NN` without a trailing newline; `zbump` sets it in the same commit as the change.

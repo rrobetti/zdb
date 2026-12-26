@@ -37,7 +37,17 @@ public class StatedQuestions {
     }
 
     public Answer askQuestion(String statement, Object... parameters) {
-        return this.session.ask(unit -> Answering.of(this.definitions, this.storedRows, unit, parameters).in(this.currentSchema).answer(statement));
+        return this.session.ask(unit -> {
+            var reader = QuestionReader.of(statement);
+            var question = reader.wholeQuestion();
+            Answering.requireValues(reader.parameters(), parameters.length);
+            if (question instanceof Question.Arranged arranged && arranged.marking()) {
+                unit.reserveWriterRole();
+            }
+            var answering = this.session.capture(() -> Answering.of(this.definitions, this.storedRows.seenBy(unit), unit, parameters)
+                    .in(this.currentSchema));
+            return answering.answer(question);
+        });
     }
 
     public void openCursor(String name, String statement, Object... parameters) {
@@ -46,11 +56,18 @@ public class StatedQuestions {
 
     void open(UnitOfWork unit, String name, String statement, Object... parameters) {
         this.cursors.requireFree(name);
+        var reader = QuestionReader.of(statement);
+        var question = reader.wholeQuestion();
+        Answering.requireValues(reader.parameters(), parameters.length);
+        if (!(question instanceof Question.Arranged arranged) || !arranged.marking()) {
+            throw Reason.NOT_IMPLEMENTED.of("a cursor for a question that does not mark its rows");
+        }
+        unit.reserveWriterRole();
         var answering = Answering.of(this.definitions, this.storedRows, unit, parameters).in(this.currentSchema);
-        var answer = answering.answer(statement);
+        var answer = answering.answer(question);
         var marked = answering.marked()
                 .orElseThrow(() -> Reason.NOT_IMPLEMENTED.of("a cursor for a question that does not mark its rows"));
-        this.cursors.open(unit, new Cursor(name, marked.schema(), marked.table(), marked.rows(), answer.rows()));
+        this.cursors.open(unit, new Cursor(name, marked.schema(), marked.table(), marked.slots(), answer.rows()));
     }
 
     /// Gives the next row of the cursor; empty when there are no more rows.

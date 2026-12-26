@@ -1,76 +1,272 @@
 package airhacks.zdb.rows.control;
 
+import java.util.AbstractList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.Supplier;
 import airhacks.zdb.rows.entity.Row;
+import airhacks.zdb.schema.control.Definitions;
 import airhacks.zdb.schema.entity.Column;
 import airhacks.zdb.schema.entity.Table;
 import airhacks.zdb.transactions.entity.UnitOfWork;
 
-/// The rows of every table of one database. A change replaces the rows of a table as a whole,
-/// so an earlier state stays valid for an undo and for the units of work that still read it.
+/// The rows of every table of one database. Published snapshots are immutable; the single writer
+/// owns the editors and their undo records until its unit of work ends.
 public class StoredRows {
 
-    volatile Map<String, List<Row>> confirmed = Map.of();
-    Map<String, List<Row>> current = Map.of();
+    volatile Map<String, PagedRows.Snapshot> confirmed = Map.of();
+    Map<String, PagedRows.Editor> current = new HashMap<>();
+    Set<String> dropped = new HashSet<>();
+    Map<String, Long> nextSlots = new HashMap<>();
     volatile UnitOfWork writer;
     Map<String, Long> lastNumbers = new HashMap<>();
+    volatile Definitions definitions;
+    long createdPages;
+    long copiedPages;
+    long copiedRowReferences;
+    long copiedDirectoryNodes;
+    long undoRecords;
+    long undoPayloadRows;
+    long fullTableMaterializations;
 
-    /// The rows as a unit of work sees them: its own unfinished changes, and of other units of work only the confirmed ones.
-    public List<Row> of(Table table, UnitOfWork viewer) {
-        var visible = this.writer == viewer ? this.current : this.confirmed;
-        return visible.getOrDefault(table.id(), List.of());
+    /// Slot numbers are scoped by the table's non-reusable identifier.
+    public record RowId(String tableId, long slot) {
+        public RowId {
+            Objects.requireNonNull(tableId);
+            if (slot < 0) {
+                throw new IllegalArgumentException("negative row slot");
+            }
+        }
     }
 
-    /// Keeps the new rows of the tables, by table id, in the unit of work.
-    public void replace(UnitOfWork unit, Map<String, List<Row>> changed) {
-        changing(unit);
-        var next = new HashMap<>(this.current);
-        next.putAll(changed);
-        this.current = Map.copyOf(next);
+    /// Counts copied storage work cumulatively and retained undo/editor state for the active writer.
+    public record Statistics(long createdPages, long copiedPages, long copiedRowReferences, long copiedDirectoryNodes,
+            long retainedPageVersions, long undoRecords, long undoPayloadRows, long fullTableMaterializations,
+            int committedTables, int allocatedTableIds) {
+    }
+
+    public StoredRows() {
+    }
+
+    private StoredRows(Map<String, PagedRows.Snapshot> confirmed) {
+        this.confirmed = confirmed;
+    }
+
+    /// Captures a reader's immutable committed directory; a writer keeps its own live editors.
+    public StoredRows seenBy(UnitOfWork viewer) {
+        return viewer != null && this.writer == viewer ? this : new StoredRows(this.confirmed);
+    }
+
+    /// Called by the writer or after it ends, not concurrently with mutation.
+    public Statistics statistics() {
+        var created = this.createdPages;
+        var copied = this.copiedPages;
+        var references = this.copiedRowReferences;
+        var directory = this.copiedDirectoryNodes;
+        long retained = 0;
+        for (var editor : this.current.values()) {
+            var accounting = editor.accounting();
+            created += accounting.createdPages();
+            copied += accounting.copiedPages();
+            references += accounting.copiedRowReferences();
+            directory += accounting.copiedDirectoryNodes();
+            retained += editor.pages.size();
+        }
+        return new Statistics(created, copied, references, directory, retained, this.undoRecords, this.undoPayloadRows,
+                this.fullTableMaterializations, this.confirmed.size(), this.nextSlots.size());
+    }
+
+    void follow(Definitions definitions) {
+        this.definitions = definitions;
+    }
+
+    public RowStorage.View view(Table table, UnitOfWork viewer) {
+        return view(table.id(), viewer);
+    }
+
+    RowStorage.View view(String tableId, UnitOfWork viewer) {
+        if (viewer != null && this.writer == viewer) {
+            if (this.dropped.contains(tableId)) {
+                return PagedRows.Snapshot.empty();
+            }
+            var editor = this.current.get(tableId);
+            if (editor != null) {
+                return editor;
+            }
+        }
+        return this.confirmed.getOrDefault(tableId, PagedRows.Snapshot.empty());
+    }
+
+    public Row get(RowId id, UnitOfWork viewer) {
+        return view(id.tableId(), viewer).get(id.slot());
+    }
+
+    /// A sequential logical view; obtaining it does not copy the table.
+    public List<Row> of(Table table, UnitOfWork viewer) {
+        return rows(view(table, viewer));
+    }
+
+    static List<Row> rows(RowStorage.View view) {
+        return rows(view::size, view::entries);
+    }
+
+    static List<Row> rows(Supplier<Integer> size, Supplier<Iterable<RowStorage.Entry>> entries) {
+        return new AbstractList<>() {
+            @Override
+            public int size() {
+                return size.get();
+            }
+
+            @Override
+            public Iterator<Row> iterator() {
+                var iterator = entries.get().iterator();
+                return new Iterator<>() {
+                    public boolean hasNext() { return iterator.hasNext(); }
+                    public Row next() { return iterator.next().row(); }
+                };
+            }
+
+            @Override
+            public Row get(int index) {
+                if (index < 0 || index >= size()) {
+                    throw new IndexOutOfBoundsException(index);
+                }
+                var iterator = iterator();
+                for (var position = 0; iterator.hasNext(); position++) {
+                    var row = iterator.next();
+                    if (position == index) {
+                        return row;
+                    }
+                }
+                throw new NoSuchElementException();
+            }
+        };
     }
 
     void changing(UnitOfWork unit) {
         unit.reserveWriterRole();
         if (this.writer != unit) {
+            this.current = new HashMap<>();
+            this.dropped = new HashSet<>();
             this.writer = unit;
-            unit.onEnd(this::publish);
+            unit.onEnd(() -> publish(unit));
         }
-        var earlier = this.current;
-        unit.onUndo(() -> this.current = earlier);
     }
 
-    void publish() {
-        this.confirmed = this.current;
+    long allocate(UnitOfWork unit, Table table) {
+        changing(unit);
+        var next = this.nextSlots.getOrDefault(table.id(), 0L);
+        if (next == Long.MAX_VALUE) {
+            throw new IllegalStateException("row identifiers exhausted");
+        }
+        this.nextSlots.put(table.id(), next + 1);
+        return next;
+    }
+
+    void set(UnitOfWork unit, String tableId, long slot, Row value) {
+        changing(unit);
+        var editor = this.current.computeIfAbsent(tableId,
+                id -> this.confirmed.getOrDefault(id, PagedRows.Snapshot.empty()).edit());
+        var previous = editor.set(slot, value);
+        this.undoRecords++;
+        if (previous != null) {
+            this.undoPayloadRows++;
+        }
+        unit.onUndo(() -> {
+            editor.restore(slot, previous);
+            this.undoRecords--;
+            if (previous != null) {
+                this.undoPayloadRows--;
+            }
+        });
+    }
+
+    public void discard(UnitOfWork unit, String tableId) {
+        changing(unit);
+        if (this.dropped.add(tableId)) {
+            unit.onUndo(() -> this.dropped.remove(tableId));
+        }
+    }
+
+    void publish(UnitOfWork unit) {
+        var next = new HashMap<>(this.confirmed);
+        var live = this.definitions == null ? null : this.definitions.seenBy(unit).schemas().stream()
+                .flatMap(schema -> schema.tables().values().stream()).map(Table::id).collect(java.util.stream.Collectors.toSet());
+        this.current.forEach((id, editor) -> {
+            if (!this.dropped.contains(id) && (live == null || live.contains(id))) {
+                next.put(id, editor.freeze());
+            }
+            var accounting = editor.accounting();
+            this.createdPages += accounting.createdPages();
+            this.copiedPages += accounting.copiedPages();
+            this.copiedRowReferences += accounting.copiedRowReferences();
+            this.copiedDirectoryNodes += accounting.copiedDirectoryNodes();
+        });
+        this.dropped.forEach(id -> {
+            next.remove(id);
+            this.nextSlots.remove(id);
+        });
+        if (live != null) {
+            next.keySet().retainAll(live);
+            this.nextSlots.keySet().retainAll(live);
+        }
+        this.confirmed = Map.copyOf(next);
+        this.current = new HashMap<>();
+        this.dropped = new HashSet<>();
+        this.undoRecords = 0;
+        this.undoPayloadRows = 0;
         this.writer = null;
     }
 
-    /// The rows of every table that the unit of work changed and has not finished, by table id.
     public Map<String, List<Row>> changedBy(UnitOfWork unit) {
         if (unit == null || this.writer != unit) {
             return Map.of();
         }
-        var earlier = this.confirmed;
-        return this.current.entrySet().stream().filter(entry -> entry.getValue() != earlier.get(entry.getKey()))
-                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+        var changed = new HashMap<String, List<Row>>();
+        this.current.forEach((id, editor) -> {
+            if (!this.dropped.contains(id)) {
+                changed.put(id, rows(editor));
+            }
+        });
+        return Map.copyOf(changed);
     }
 
-    /// The confirmed rows of every table, by table id.
     public Map<String, List<Row>> confirmed() {
-        return this.confirmed;
+        var rows = new HashMap<String, List<Row>>();
+        this.confirmed.forEach((id, snapshot) -> rows.put(id, rows(snapshot)));
+        return Map.copyOf(rows);
     }
 
     public synchronized Map<String, Long> lastNumbers() {
         return Map.copyOf(this.lastNumbers);
     }
 
-    /// Puts back the rows and the automatic numbers that an earlier run of the application confirmed.
     public synchronized void restore(Map<String, List<Row>> rows, Map<String, Long> numbers) {
-        this.confirmed = Map.copyOf(rows);
-        this.current = this.confirmed;
+        var restored = new HashMap<String, PagedRows.Snapshot>();
+        var slots = new HashMap<String, Long>();
+        rows.forEach((id, values) -> {
+            var editor = PagedRows.Snapshot.empty().edit();
+            long slot = 0;
+            for (var value : values) {
+                editor.set(slot++, value);
+            }
+            restored.put(id, editor.freeze());
+            this.createdPages += editor.accounting().createdPages();
+            this.copiedDirectoryNodes += editor.accounting().copiedDirectoryNodes();
+            slots.put(id, slot);
+        });
+        this.confirmed = Map.copyOf(restored);
+        this.current = new HashMap<>();
+        this.dropped = new HashSet<>();
+        this.nextSlots = slots;
         this.lastNumbers = new HashMap<>(numbers);
+        this.fullTableMaterializations += rows.size();
     }
 
     /// As in Derby, an undone unit of work does not give its automatic numbers back.
