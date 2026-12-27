@@ -71,6 +71,7 @@ public class RunningWork {
             return;
         }
         synchronized (this.confirmation) {
+            unit.prepare();
             this.journal.keep(unit);
             synchronized (this.publication) {
                 unit.finish();

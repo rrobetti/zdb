@@ -15,6 +15,9 @@ public class UnitOfWork {
     Consumer<UnitOfWork> writerRole = _ -> {};
     Deque<Runnable> undoActions = new ArrayDeque<>();
     List<Runnable> endActions = new ArrayList<>();
+    List<Runnable> preparationActions = new ArrayList<>();
+    boolean confirming;
+    boolean prepared;
     List<Savepoint> savepoints = new ArrayList<>();
     List<String> lockedTables = new ArrayList<>();
     volatile boolean writer;
@@ -51,12 +54,30 @@ public class UnitOfWork {
 
     public void onUndo(Runnable action) {
         reserveWriterRole();
+        this.prepared = false;
         this.undoActions.push(action);
     }
 
     /// Runs when the unit of work ends, confirmed or undone. The action registered last runs first.
     public void onEnd(Runnable action) {
         this.endActions.add(action);
+    }
+
+    /// Prepares a potentially failing commit outside the publication boundary.
+    public void onPrepare(Runnable action) {
+        this.prepared = false;
+        this.preparationActions.add(action);
+        onEnd(() -> this.preparationActions.remove(action));
+    }
+
+    public void prepare() {
+        this.prepared = false;
+        this.preparationActions.forEach(Runnable::run);
+        this.prepared = true;
+    }
+
+    public boolean confirming() {
+        return this.confirming;
     }
 
     public int endPosition() {
@@ -75,6 +96,7 @@ public class UnitOfWork {
     }
 
     public void undoTo(int position) {
+        this.prepared = false;
         while (this.undoActions.size() > position) {
             this.undoActions.pop().run();
         }
@@ -86,8 +108,15 @@ public class UnitOfWork {
     }
 
     public void finish() {
+        if (!this.prepared) prepare();
+        this.confirming = true;
         this.undoActions.clear();
-        end();
+        try {
+            end();
+        } finally {
+            this.confirming = false;
+            this.prepared = false;
+        }
     }
 
     void end() {

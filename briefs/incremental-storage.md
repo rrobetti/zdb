@@ -128,11 +128,49 @@ page. For example, slot 260 is on page 1 at position 4 (counting from zero).
 The directory leads to page 1. A writer checks its edited pages first and
 uses the committed directory if it has no edited copy.
 
-An SQL value such as `id = 260` is **not** the internal slot number. Today,
-ordinary `SELECT` and `UPDATE` find matching rows by visiting the table's
-pages and checking the condition on each row, not by using an index to jump
-to a page. An update then uses each matching row's slot to find and change
-the right page.
+An SQL value such as `id = 260` is **not** the internal slot number.
+
+### Query indexes
+
+The existing exact hash maps were **not replaced**. Each primary key, UNIQUE
+constraint, and SQL index also has a paged, copy-on-write B+ tree ordered by
+its indexed values. Both structures hold row IDs, not copies of rows. The hash
+map keeps the existing exact constraint checks; the tree finds query candidates.
+Keeping both costs extra memory, which has not yet been measured.
+
+For example:
+
+```sql
+CREATE INDEX I ON T (A, B);
+SELECT * FROM T WHERE A = 1 AND B = 2;
+SELECT * FROM T WHERE A BETWEEN 1 AND 5;
+```
+
+An equality lookup can use the whole key `(A, B)` or its leftmost prefix
+`(A)`, but not `B` alone. A supported range such as `BETWEEN` or `A > 1`
+uses the first indexed column. Later columns do not narrow that range.
+For a given index, an available equality prefix is tried before a range;
+remaining conditions are checked afterwards. Some compound ranges and other
+expressions fall back to a scan. SELECT, UPDATE, and DELETE recheck the
+original WHERE condition on each candidate. Joins and subqueries use the
+existing path.
+
+An index hint names an existing index or key, for example:
+
+```sql
+SELECT * FROM T --DERBY-PROPERTIES index=I
+WHERE A = 1;
+```
+
+The hint traverses the named index in index order; a separate eligible index
+may first find WHERE candidates, which are then filtered in the hinted order.
+If index traversal is unavailable, ZDB scans and sorts instead. An unknown
+hint is rejected. Use `ORDER BY` when a particular result order is required.
+
+Physical entries include NULL components; constraint maps still exclude them.
+Readers keep the committed tree roots while a writer changes private roots.
+Floating-point bounds and some unsupported comparisons use a scan to avoid
+missing rows when SQL comparison differs from index ordering.
 
 ## Constraint checks
 
@@ -173,7 +211,10 @@ they still reference it.
 
 When a write succeeds, ZDB updates the affected lookup entries as well as
 the rows. A rollback or savepoint rollback reverses both together. The
-lookups are for constraint checks, not for speeding up ordinary SELECTs.
+lookups are shared by constraint checks and supported query execution.  Exact
+hash entries preserve duplicate detection and point to stable row IDs; an
+ordered view supports range and leftmost-prefix traversal.  Non-unique indexes
+store sets of row IDs for one logical key.
 
 ### Keeping the lookups in step
 

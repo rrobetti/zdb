@@ -53,6 +53,9 @@ The URL follows Derby's shape with zdb's prefix:
 - A connection supports prepared statements, batches, transaction control (`setAutoCommit`, `commit`, `rollback`), savepoints and named cursors.
 - `BLOB` and `BINARY LARGE OBJECT` values can be written with `setBytes` and read with `getBytes` or `getBlob`. BLOB keys, indexes and comparisons are not supported; other binary SQL types are not yet supported.
 - `getMetaData()` describes tables, columns, primary keys, indexes and schemas.
+- Primary/unique constraints and SQL indexes provide incrementally maintained
+  physical access for equality and ordered predicates; unsupported predicate
+  combinations retain full-table execution with the original WHERE check.
 - An error carries Derby's SQL state and text.
 
 [`zdbJdbcDemo`](zdbJdbcDemo) is a runnable script with more statements.

@@ -93,8 +93,21 @@ indexes. Peak RSS, retained index memory, allocations, GC, and the 100,000
 constrained-row heap target remain unmeasured. The earlier paging measurements
 above are not evidence of constraint-index speedup.
 
-Unmet work includes randomized differential testing; the full matrix for
-type/equality edges, transactional DDL, recovery, savepoints, and concurrency;
+The paged physical query-index changes have not been benchmarked
+against PR #4. In particular, the retained-memory overhead of the B+ tree
+(including its duplicate row-ID references beside the exact
+constraint map), insertion throughput, lookup latency, range traversal, GC,
+and snapshot retention have not been measured.
+
+A Java 25 thread-allocation probe used a 768 MiB heap, five warm-up point
+queries, and three repetitions of 20 queries. Per SELECT, PR #4 allocated
+491–565 KB at 1,000 rows and about 4,740 KB at 10,000 rows. PR #6 before
+integration allocated about 2,837 KB and 38,848 KB. The paged tree allocated
+23–25 KB and 23–28 KB respectively. These are allocated bytes, not retained
+heap, RSS, or throughput measurements.
+
+Unmet work includes the full randomized type/equality matrix, transactional
+DDL, recovery, savepoint, and concurrency interleavings;
 and counters for hash collisions/resizing and index undo. Existing tests cover
 the current INSERT/UPDATE/DELETE, cascade, rollback, recovery, and writer-role
 regressions, but do not replace that full matrix.

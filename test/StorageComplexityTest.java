@@ -154,6 +154,22 @@ void primaryKeyMembershipIsIncremental() throws Exception {
         equal("ordinary DML index rebuilds", 0L,
                 changed.constraintIndexRebuilds() - before.constraintIndexRebuilds());
         equal("row-local check evaluations", 10_000L, changed.checkEvaluations() - before.checkEvaluations());
+        var lookupsBefore = running.storedRows().statistics();
+        try (var found = statement.executeQuery("SELECT ID FROM T WHERE ID = 4321")) {
+            if (!found.next() || found.getInt(1) != 4321 || found.next()) {
+                throw new AssertionError("primary-key index did not return one row");
+            }
+        }
+        try (var missing = statement.executeQuery("SELECT ID FROM T WHERE ID = 20000")) {
+            if (missing.next()) throw new AssertionError("missing key returned a row");
+        }
+        var lookupsAfter = running.storedRows().statistics();
+        equal("physical index lookups", 2L,
+                lookupsAfter.physicalIndexLookups() - lookupsBefore.physicalIndexLookups());
+        equal("primary-key candidate row IDs", 1L,
+                lookupsAfter.candidateRowIds() - lookupsBefore.candidateRowIds());
+        equal("primary-key query full scans", 0L,
+                lookupsAfter.fullTableScans() - lookupsBefore.fullTableScans());
         connection.commit();
     } finally {
         databases.stopDatabase(running);

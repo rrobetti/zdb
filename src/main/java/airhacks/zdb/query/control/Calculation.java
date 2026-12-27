@@ -49,6 +49,10 @@ public class Calculation {
         this.parameters = parameters;
     }
 
+    public List<Object> parameters() {
+        return this.parameters;
+    }
+
     /// Checks the value against the scope and gives its kind; null when only a row can tell.
     public Kind kind(Expression expression, Scope scope) {
         return switch (expression) {

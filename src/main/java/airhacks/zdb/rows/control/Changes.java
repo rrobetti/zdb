@@ -186,6 +186,18 @@ public class Changes {
             return table(target).entries();
         }
 
+        Iterable<RowStorage.Entry> indexedEntries(Target target, Expression condition) {
+            var ids = this.answering.indexedRows(target.table(), condition);
+            if (ids == null) {
+                Changes.this.stored.fullTableScan(target.table(), this.unit);
+                return table(target).entries();
+            }
+            return () -> ids.stream()
+                    .map(id -> new RowStorage.Entry(id.slot(), table(target).get(id.slot())))
+                    .filter(entry -> entry.row() != null)
+                    .iterator();
+        }
+
         void touch(Target target) {
             this.touched.put(target.table().id(), target);
             table(target);
@@ -384,7 +396,7 @@ public class Changes {
         draft.validate(condition, scope);
         draft.touch(target);
         long count = 0;
-        for (var entry : draft.entries(target)) {
+        for (var entry : draft.indexedEntries(target, condition)) {
             if (draft.holds(condition, scope, entry.row())) {
                 draft.set(target, entry.slot(), changed(draft, target, scope, entry.row(), newValues));
                 count++;
@@ -431,7 +443,7 @@ public class Changes {
         var target = target(draft.visible, name);
         var scope = target.scope(exposedName);
         draft.validate(condition, scope);
-        var count = remove(draft, target, entry -> draft.holds(condition, scope, entry.row()));
+        var count = remove(draft, target, condition, entry -> draft.holds(condition, scope, entry.row()));
         check(draft, target, REMOVE);
         draft.keep();
         return Outcome.of(count);
@@ -484,10 +496,15 @@ public class Changes {
     }
 
     long remove(Draft draft, Target target, Predicate<RowStorage.Entry> matches) {
+        return remove(draft, target, null, matches);
+    }
+
+    long remove(Draft draft, Target target, Expression condition, Predicate<RowStorage.Entry> matches) {
         var references = references(draft.visible, target);
         var removed = new ArrayList<Row>();
         long count = 0;
-        for (var entry : draft.entries(target)) {
+        var entries = condition == null ? draft.entries(target) : draft.indexedEntries(target, condition);
+        for (var entry : entries) {
             if (matches.test(entry)) {
                 if (!references.isEmpty()) {
                     removed.add(entry.row());
