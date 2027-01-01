@@ -168,6 +168,9 @@ public class Calculation {
 
     /// Derby compares a number only with a number, and a date or time also with a text that holds one.
     static boolean comparable(Kind left, Kind right) {
+        if (left == Kind.LARGE_BINARY || right == Kind.LARGE_BINARY) {
+            return false;
+        }
         if (left == null || right == null || left == right) {
             return true;
         }

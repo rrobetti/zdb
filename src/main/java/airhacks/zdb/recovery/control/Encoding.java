@@ -33,6 +33,7 @@ public interface Encoding {
     char DATE = 'd';
     char TIME = 't';
     char TIMESTAMP = 'T';
+    char BINARY = 'b';
 
     static void text(DataOutputStream out, String text) throws IOException {
         out.writeBoolean(text != null);
@@ -244,6 +245,11 @@ public interface Encoding {
                 out.writeDouble(floating);
             }
             case String text -> tagged(out, TEXT, text);
+            case byte[] bytes -> {
+                out.writeChar(BINARY);
+                out.writeInt(bytes.length);
+                out.write(bytes);
+            }
             case Boolean choice -> {
                 out.writeChar(TRUE_FALSE);
                 out.writeBoolean(choice);
@@ -272,7 +278,18 @@ public interface Encoding {
             case DATE -> LocalDate.parse(text(in));
             case TIME -> LocalTime.parse(text(in));
             case TIMESTAMP -> LocalDateTime.parse(text(in));
+            case BINARY -> binary(in);
             default -> throw new IOException("unknown kind of stored value: " + tag);
         };
+    }
+
+    static byte[] binary(DataInputStream in) throws IOException {
+        var length = in.readInt();
+        if (length < 0) {
+            throw new IOException("negative binary value length: " + length);
+        }
+        var bytes = new byte[length];
+        in.readFully(bytes);
+        return bytes;
     }
 }

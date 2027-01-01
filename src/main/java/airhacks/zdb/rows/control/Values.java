@@ -35,8 +35,19 @@ public interface Values {
             case TIMESTAMP -> value instanceof LocalDateTime ? value
                     : parsed(text(column, value).strip().replace(BLANK, 'T'), LocalDateTime::parse);
             case TRUE_FALSE -> trueFalse(column, value);
-            case LARGE_BINARY -> throw Reason.NOT_IMPLEMENTED.of("values for " + column.typeName());
+            case LARGE_BINARY -> binary(column, value);
         };
+    }
+
+    static byte[] binary(Column column, Object value) {
+        if (!(value instanceof byte[] bytes)) {
+            throw incompatible(column, value);
+        }
+        var length = size(column, 1, UNLIMITED);
+        if (bytes.length > length) {
+            throw Reason.TRUNCATION.of(column.typeName(), "binary value", length);
+        }
+        return bytes.clone();
     }
 
     static BigDecimal number(Column column, Object value) {
